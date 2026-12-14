@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -59,16 +60,19 @@ func main() {
 	}
 
 	smtpProvider := smtp.NewProvider(cfg.SMTPTimeout, cfg.AllowInsecureSMTP)
+	webhooks := service.NewWebhookDispatcher(store, cfg.WebhookTimeout, cfg.AllowPrivateWebhooks)
 	gw := service.NewGateway(store, map[domain.ProviderType]ports.EmailProvider{
 		domain.ProviderSMTP: smtpProvider,
-	}, service.Limits{
+	}, webhooks, service.Limits{
 		MaxAttachmentBytes:       cfg.MaxAttachmentBytes,
 		MaxTotalAttachmentsBytes: cfg.MaxTotalAttachmentsBytes,
 		MaxRecipientsPerMessage:  cfg.MaxRecipientsPerMessage,
+		MaxRetryAttempts:         cfg.MaxRetryAttempts,
 		AllowInsecureSMTP:        cfg.AllowInsecureSMTP,
 	})
 
-	api := httpapi.NewServer(store, gw, cfg.AdminAPIKey, cfg.MaxTotalAttachmentsBytes, cfg.MaxAttachmentBytes, logger)
+	worker := service.NewWorker(gw, webhooks, cfg.WorkerPollInterval, logger)
+	api := httpapi.NewServer(store, gw, webhooks, cfg.AdminAPIKey, cfg.MaxTotalAttachmentsBytes, cfg.MaxAttachmentBytes, logger)
 
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -82,11 +86,19 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		worker.Run(ctx)
+	}()
+
 	go func() {
 		logger.Info("go-mail-gateway listening",
 			"addr", cfg.ListenAddr,
 			"sqlite_path", cfg.SQLitePath,
 			"allow_insecure_smtp", cfg.AllowInsecureSMTP,
+			"allow_private_webhooks", cfg.AllowPrivateWebhooks,
 		)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("http server stopped unexpectedly", "error", err)
@@ -100,6 +112,7 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
-		logger.Error("graceful shutdown failed", "error", err)
+		logger.Error("graceful http shutdown failed", "error", err)
 	}
+	wg.Wait()
 }

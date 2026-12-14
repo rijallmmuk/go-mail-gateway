@@ -19,7 +19,11 @@ type Config struct {
 	BootstrapAppKey          string
 	BootstrapAppKeyName      string
 	AllowInsecureSMTP        bool
+	AllowPrivateWebhooks     bool
 	SMTPTimeout              time.Duration
+	WebhookTimeout           time.Duration
+	WorkerPollInterval       time.Duration
+	MaxRetryAttempts         int
 	MaxAttachmentBytes       int64
 	MaxTotalAttachmentsBytes int64
 	MaxRecipientsPerMessage  int
@@ -33,7 +37,11 @@ func LoadFromEnv() (Config, error) {
 		BootstrapAppKey:          strings.TrimSpace(os.Getenv("BOOTSTRAP_APP_KEY")),
 		BootstrapAppKeyName:      envOrDefault("BOOTSTRAP_APP_KEY_NAME", "default-app"),
 		AllowInsecureSMTP:        envBool("ALLOW_INSECURE_SMTP", false),
+		AllowPrivateWebhooks:     envBool("ALLOW_PRIVATE_WEBHOOKS", false),
 		SMTPTimeout:              time.Duration(envInt("SMTP_TIMEOUT_SECONDS", 20)) * time.Second,
+		WebhookTimeout:           time.Duration(envInt("WEBHOOK_TIMEOUT_SECONDS", 10)) * time.Second,
+		WorkerPollInterval:       time.Duration(envInt("WORKER_POLL_INTERVAL_MS", 1000)) * time.Millisecond,
+		MaxRetryAttempts:         envInt("MAX_RETRY_ATTEMPTS", 5),
 		MaxAttachmentBytes:       envInt64("MAX_ATTACHMENT_BYTES", 10*1024*1024),
 		MaxTotalAttachmentsBytes: envInt64("MAX_TOTAL_ATTACHMENTS_BYTES", 15*1024*1024),
 		MaxRecipientsPerMessage:  envInt("MAX_RECIPIENTS_PER_MESSAGE", 50),

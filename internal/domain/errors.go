@@ -13,4 +13,6 @@ var (
 	ErrRateLimited       = errors.New("per-minute account rate limit exceeded")
 	ErrQuotaExceeded     = errors.New("daily account sending quota exceeded")
 	ErrInsecureForbidden = errors.New("unencrypted smtp is disabled; set ALLOW_INSECURE_SMTP=true for local development")
+	ErrSuppressed        = errors.New("recipient address is in suppression list due to previous hard bounce")
+	ErrUnsafeWebhookURL  = errors.New("webhook url blocked by anti-ssrf policy")
 )

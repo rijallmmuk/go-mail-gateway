@@ -107,6 +107,9 @@ CREATE TABLE IF NOT EXISTS messages (
 	recipients_json TEXT NOT NULL,
 	subject TEXT NOT NULL,
 	status TEXT NOT NULL,
+	attempt_count INTEGER NOT NULL DEFAULT 0,
+	max_attempts INTEGER NOT NULL DEFAULT 5,
+	next_attempt_at TEXT,
 	provider_message_id TEXT NOT NULL DEFAULT '',
 	smtp_code INTEGER NOT NULL DEFAULT 0,
 	error_message TEXT NOT NULL DEFAULT '',
@@ -115,11 +118,68 @@ CREATE TABLE IF NOT EXISTS messages (
 	UNIQUE(api_key_id, idempotency_key)
 );
 
+CREATE TABLE IF NOT EXISTS message_payloads (
+	message_id TEXT PRIMARY KEY,
+	payload_enc TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS suppressions (
+	email TEXT PRIMARY KEY,
+	reason TEXT NOT NULL,
+	smtp_code INTEGER NOT NULL DEFAULT 0,
+	source_message_id TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS webhooks (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	url TEXT NOT NULL,
+	secret_enc TEXT NOT NULL,
+	events_json TEXT NOT NULL DEFAULT '[]',
+	active INTEGER NOT NULL DEFAULT 1,
+	created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+	id TEXT PRIMARY KEY,
+	webhook_id TEXT NOT NULL,
+	event_type TEXT NOT NULL,
+	payload_json TEXT NOT NULL,
+	status TEXT NOT NULL,
+	attempt_count INTEGER NOT NULL DEFAULT 0,
+	max_attempts INTEGER NOT NULL DEFAULT 5,
+	next_attempt_at TEXT,
+	last_http_code INTEGER NOT NULL DEFAULT 0,
+	last_error TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	FOREIGN KEY(webhook_id) REFERENCES webhooks(id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_messages_account_created ON messages(account_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_messages_status ON messages(status);
+CREATE INDEX IF NOT EXISTS idx_messages_status_next ON messages(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_messages_provider_id ON messages(provider_message_id);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due ON webhook_deliveries(status, next_attempt_at);
 `
-	_, err := s.db.Exec(schema)
-	return err
+	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+
+	// Migrasi aman untuk database Fase 1 yang sudah ada sebelumnya.
+	for _, stmt := range []string{
+		`ALTER TABLE messages ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE messages ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 5`,
+		`ALTER TABLE messages ADD COLUMN next_attempt_at TEXT`,
+	} {
+		_, err := s.db.Exec(stmt)
+		if err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error {
@@ -286,15 +346,36 @@ FROM api_keys ORDER BY created_at ASC`)
 	return keys, rows.Err()
 }
 
-func (s *Store) ReserveMessage(ctx context.Context, rec domain.MessageRecord) (domain.MessageRecord, bool, error) {
+func (s *Store) ReserveMessage(ctx context.Context, rec domain.MessageRecord, payload *domain.Message) (domain.MessageRecord, bool, error) {
 	recipientsJSON, err := json.Marshal(rec.Recipients)
 	if err != nil {
 		return domain.MessageRecord{}, false, err
 	}
+
+	var payloadEnc string
+	if payload != nil {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return domain.MessageRecord{}, false, err
+		}
+		payloadEnc, err = s.box.Encrypt(string(raw))
+		if err != nil {
+			return domain.MessageRecord{}, false, fmt.Errorf("encrypt message payload: %w", err)
+		}
+	}
+
 	now := time.Now().UTC()
 	nowStr := now.Format(time.RFC3339Nano)
 	rec.CreatedAt = now
 	rec.UpdatedAt = now
+	if rec.MaxAttempts <= 0 {
+		rec.MaxAttempts = 5
+	}
+
+	var nextAttempt any
+	if rec.NextAttemptAt != nil {
+		nextAttempt = rec.NextAttemptAt.UTC().Format(time.RFC3339Nano)
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -306,10 +387,12 @@ func (s *Store) ReserveMessage(ctx context.Context, rec domain.MessageRecord) (d
 INSERT OR IGNORE INTO messages (
 	id, api_key_id, account_id, idempotency_key, payload_hash,
 	from_address, recipients_json, subject, status,
+	attempt_count, max_attempts, next_attempt_at,
 	provider_message_id, smtp_code, error_message, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, '', ?, ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, '', ?, ?)`,
 		rec.ID, rec.APIKeyID, rec.AccountID, rec.IdempotencyKey, rec.PayloadHash,
 		rec.FromAddress, string(recipientsJSON), rec.Subject, string(rec.Status),
+		rec.AttemptCount, rec.MaxAttempts, nextAttempt,
 		nowStr, nowStr,
 	)
 	if err != nil {
@@ -318,18 +401,22 @@ INSERT OR IGNORE INTO messages (
 
 	inserted, _ := res.RowsAffected()
 	if inserted == 1 {
+		if payloadEnc != "" {
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO message_payloads (message_id, payload_enc, created_at) VALUES (?, ?, ?)`,
+				rec.ID, payloadEnc, nowStr,
+			); err != nil {
+				return domain.MessageRecord{}, false, err
+			}
+		}
 		if err := tx.Commit(); err != nil {
 			return domain.MessageRecord{}, false, err
 		}
 		return rec, true, nil
 	}
 
-	// Kunci idempotency sudah pernah dipakai: ambil record lama & cocokkan hash payload.
-	existing, err := scanMessageRow(tx.QueryRowContext(ctx, `
-SELECT id, api_key_id, account_id, idempotency_key, payload_hash,
-       from_address, recipients_json, subject, status,
-       provider_message_id, smtp_code, error_message, created_at, updated_at
-FROM messages WHERE api_key_id = ? AND idempotency_key = ?`, rec.APIKeyID, rec.IdempotencyKey))
+	existing, err := scanMessageRow(tx.QueryRowContext(ctx, selectMessageCols+`
+WHERE api_key_id = ? AND idempotency_key = ?`, rec.APIKeyID, rec.IdempotencyKey))
 	if err != nil {
 		return domain.MessageRecord{}, false, err
 	}
@@ -347,25 +434,169 @@ func (s *Store) UpdateMessageResult(ctx context.Context, id string, status domai
 	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
 	_, err := s.db.ExecContext(ctx, `
 UPDATE messages
-SET status = ?, provider_message_id = ?, smtp_code = ?, error_message = ?, updated_at = ?
+SET status = ?,
+    next_attempt_at = NULL,
+    provider_message_id = CASE WHEN ? = '' THEN provider_message_id ELSE ? END,
+    smtp_code = CASE WHEN ? = 0 THEN smtp_code ELSE ? END,
+    error_message = ?,
+    updated_at = ?
 WHERE id = ?`,
-		string(status), providerMsgID, smtpCode, errMsg, nowStr, id,
+		string(status), providerMsgID, providerMsgID, smtpCode, smtpCode, errMsg, nowStr, id,
 	)
 	return err
 }
 
+func (s *Store) ScheduleMessageRetry(ctx context.Context, id string, attemptCount int, nextAttemptAt time.Time, smtpCode int, errMsg string) error {
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := s.db.ExecContext(ctx, `
+UPDATE messages
+SET status = ?,
+    attempt_count = ?,
+    next_attempt_at = ?,
+    smtp_code = ?,
+    error_message = ?,
+    updated_at = ?
+WHERE id = ?`,
+		string(domain.StatusRetryScheduled), attemptCount, nextAttemptAt.UTC().Format(time.RFC3339Nano),
+		smtpCode, errMsg, nowStr, id,
+	)
+	return err
+}
+
+func (s *Store) DeleteMessagePayload(ctx context.Context, messageID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM message_payloads WHERE message_id = ?`, messageID)
+	return err
+}
+
 func (s *Store) GetMessage(ctx context.Context, id string, apiKeyID string) (domain.MessageRecord, error) {
-	query := `
-SELECT id, api_key_id, account_id, idempotency_key, payload_hash,
-       from_address, recipients_json, subject, status,
-       provider_message_id, smtp_code, error_message, created_at, updated_at
-FROM messages WHERE id = ?`
+	query := selectMessageCols + ` WHERE id = ?`
 	args := []any{id}
 	if apiKeyID != "" {
 		query += " AND api_key_id = ?"
 		args = append(args, apiKeyID)
 	}
 	return scanMessageRow(s.db.QueryRowContext(ctx, query, args...))
+}
+
+func (s *Store) FindMessageByProviderID(ctx context.Context, providerMessageID string) (domain.MessageRecord, error) {
+	clean := strings.TrimSpace(providerMessageID)
+	if clean == "" {
+		return domain.MessageRecord{}, domain.ErrNotFound
+	}
+	withAngles := clean
+	if !strings.HasPrefix(withAngles, "<") {
+		withAngles = "<" + withAngles + ">"
+	}
+	withoutAngles := strings.Trim(clean, "<>")
+
+	return scanMessageRow(s.db.QueryRowContext(ctx, selectMessageCols+`
+WHERE provider_message_id IN (?, ?, ?)
+ORDER BY created_at DESC LIMIT 1`, clean, withAngles, withoutAngles))
+}
+
+func (s *Store) ListMessagesByStatus(ctx context.Context, status domain.SubmissionStatus, limit int) ([]domain.MessageRecord, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, selectMessageCols+`
+WHERE status = ?
+ORDER BY updated_at DESC LIMIT ?`, string(status), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]domain.MessageRecord, 0)
+	for rows.Next() {
+		rec, err := scanMessageRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// RecoverProcessingMessages memindahkan pesan yang tertinggal di status 'processing' akibat crash
+// ke 'submission_unknown' (bukan diulang otomatis) untuk mencegah pengiriman ganda.
+func (s *Store) RecoverProcessingMessages(ctx context.Context) (int64, error) {
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(ctx, `
+UPDATE messages
+SET status = ?,
+    next_attempt_at = NULL,
+    error_message = 'gateway restarted while submission was in flight; outcome unknown',
+    updated_at = ?
+WHERE status = ?`,
+		string(domain.StatusSubmissionUnknown), nowStr, string(domain.StatusProcessing),
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (s *Store) ClaimNextMessageJob(ctx context.Context, now time.Time) (*domain.QueuedMessageJob, error) {
+	nowStr := now.UTC().Format(time.RFC3339Nano)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rec, err := scanMessageRow(tx.QueryRowContext(ctx, selectMessageCols+`
+WHERE status IN ('queued', 'retry_scheduled')
+  AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+ORDER BY created_at ASC
+LIMIT 1`, nowStr))
+	if errors.Is(err, domain.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var payloadEnc string
+	err = tx.QueryRowContext(ctx, `SELECT payload_enc FROM message_payloads WHERE message_id = ?`, rec.ID).Scan(&payloadEnc)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, _ = tx.ExecContext(ctx, `UPDATE messages SET status = ?, error_message = 'missing outbox payload', updated_at = ? WHERE id = ?`,
+			string(domain.StatusDeadLetter), nowStr, rec.ID)
+		_ = tx.Commit()
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	rec.AttemptCount++
+	rec.Status = domain.StatusProcessing
+	if _, err := tx.ExecContext(ctx, `
+UPDATE messages
+SET status = ?, attempt_count = ?, next_attempt_at = NULL, updated_at = ?
+WHERE id = ?`,
+		string(domain.StatusProcessing), rec.AttemptCount, nowStr, rec.ID,
+	); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	plain, err := s.box.Decrypt(payloadEnc)
+	if err != nil {
+		_ = s.UpdateMessageResult(ctx, rec.ID, domain.StatusDeadLetter, "", 0, "failed to decrypt outbox payload")
+		return nil, err
+	}
+
+	var payload domain.Message
+	if err := json.Unmarshal([]byte(plain), &payload); err != nil {
+		_ = s.UpdateMessageResult(ctx, rec.ID, domain.StatusDeadLetter, "", 0, "corrupt outbox payload")
+		return nil, err
+	}
+
+	return &domain.QueuedMessageJob{Record: rec, Payload: payload}, nil
 }
 
 func (s *Store) CountAccountSentSince(ctx context.Context, accountID string, since time.Time) (int, error) {
@@ -379,6 +610,237 @@ WHERE account_id = ?
 	).Scan(&count)
 	return count, err
 }
+
+func (s *Store) AddSuppression(ctx context.Context, sup domain.Suppression) error {
+	email := strings.ToLower(strings.TrimSpace(sup.Email))
+	if email == "" {
+		return nil
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO suppressions (email, reason, smtp_code, source_message_id, created_at)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(email) DO UPDATE SET
+	reason = excluded.reason,
+	smtp_code = excluded.smtp_code,
+	source_message_id = excluded.source_message_id`,
+		email, sup.Reason, sup.SMTPCode, sup.SourceMessageID, nowStr,
+	)
+	return err
+}
+
+func (s *Store) IsSuppressed(ctx context.Context, email string) (bool, domain.Suppression, error) {
+	clean := strings.ToLower(strings.TrimSpace(email))
+	var sup domain.Suppression
+	var createdStr string
+	err := s.db.QueryRowContext(ctx, `
+SELECT email, reason, smtp_code, source_message_id, created_at
+FROM suppressions WHERE email = ?`, clean).Scan(
+		&sup.Email, &sup.Reason, &sup.SMTPCode, &sup.SourceMessageID, &createdStr,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, domain.Suppression{}, nil
+	}
+	if err != nil {
+		return false, domain.Suppression{}, err
+	}
+	sup.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
+	return true, sup, nil
+}
+
+func (s *Store) ListSuppressions(ctx context.Context, limit int) ([]domain.Suppression, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT email, reason, smtp_code, source_message_id, created_at
+FROM suppressions ORDER BY created_at DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]domain.Suppression, 0)
+	for rows.Next() {
+		var sup domain.Suppression
+		var createdStr string
+		if err := rows.Scan(&sup.Email, &sup.Reason, &sup.SMTPCode, &sup.SourceMessageID, &createdStr); err != nil {
+			return nil, err
+		}
+		sup.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
+		out = append(out, sup)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteSuppression(ctx context.Context, email string) error {
+	clean := strings.ToLower(strings.TrimSpace(email))
+	res, err := s.db.ExecContext(ctx, `DELETE FROM suppressions WHERE email = ?`, clean)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) CreateWebhook(ctx context.Context, hook domain.Webhook) error {
+	secretEnc, err := s.box.Encrypt(hook.Secret)
+	if err != nil {
+		return fmt.Errorf("encrypt webhook secret: %w", err)
+	}
+	eventsJSON, err := json.Marshal(hook.Events)
+	if err != nil {
+		return err
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err = s.db.ExecContext(ctx, `
+INSERT INTO webhooks (id, name, url, secret_enc, events_json, active, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		hook.ID, hook.Name, hook.URL, secretEnc, string(eventsJSON), boolToInt(hook.Active), nowStr,
+	)
+	return err
+}
+
+func (s *Store) GetWebhook(ctx context.Context, id string) (domain.Webhook, error) {
+	return s.scanWebhook(s.db.QueryRowContext(ctx, `
+SELECT id, name, url, secret_enc, events_json, active, created_at
+FROM webhooks WHERE id = ?`, id), true)
+}
+
+func (s *Store) ListWebhooks(ctx context.Context) ([]domain.Webhook, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, name, url, secret_enc, events_json, active, created_at
+FROM webhooks ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]domain.Webhook, 0)
+	for rows.Next() {
+		hook, err := s.scanWebhook(rows, false)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, hook)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteWebhook(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM webhooks WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) EnqueueWebhookDelivery(ctx context.Context, d domain.WebhookDelivery) error {
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if d.MaxAttempts <= 0 {
+		d.MaxAttempts = 5
+	}
+	if d.Status == "" {
+		d.Status = "pending"
+	}
+	var nextAttempt any = nowStr
+	if d.NextAttemptAt != nil {
+		nextAttempt = d.NextAttemptAt.UTC().Format(time.RFC3339Nano)
+	}
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO webhook_deliveries (
+	id, webhook_id, event_type, payload_json, status,
+	attempt_count, max_attempts, next_attempt_at,
+	last_http_code, last_error, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, ?)`,
+		d.ID, d.WebhookID, d.EventType, d.PayloadJSON, d.Status,
+		d.AttemptCount, d.MaxAttempts, nextAttempt, nowStr, nowStr,
+	)
+	return err
+}
+
+func (s *Store) ClaimNextWebhookDelivery(ctx context.Context, now time.Time) (*domain.WebhookDelivery, error) {
+	nowStr := now.UTC().Format(time.RFC3339Nano)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var d domain.WebhookDelivery
+	var nextStr sql.NullString
+	var createdStr, updatedStr string
+
+	err = tx.QueryRowContext(ctx, `
+SELECT id, webhook_id, event_type, payload_json, status,
+       attempt_count, max_attempts, next_attempt_at,
+       last_http_code, last_error, created_at, updated_at
+FROM webhook_deliveries
+WHERE status = 'pending'
+  AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+ORDER BY created_at ASC
+LIMIT 1`, nowStr).Scan(
+		&d.ID, &d.WebhookID, &d.EventType, &d.PayloadJSON, &d.Status,
+		&d.AttemptCount, &d.MaxAttempts, &nextStr,
+		&d.LastHTTPCode, &d.LastError, &createdStr, &updatedStr,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	d.AttemptCount++
+	d.Status = "delivering"
+	if _, err := tx.ExecContext(ctx, `
+UPDATE webhook_deliveries SET status = 'delivering', attempt_count = ?, updated_at = ? WHERE id = ?`,
+		d.AttemptCount, nowStr, d.ID,
+	); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	d.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
+	d.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedStr)
+	if nextStr.Valid {
+		if t, err := time.Parse(time.RFC3339Nano, nextStr.String); err == nil {
+			d.NextAttemptAt = &t
+		}
+	}
+	return &d, nil
+}
+
+func (s *Store) UpdateWebhookDelivery(ctx context.Context, id string, status string, attemptCount int, nextAttemptAt *time.Time, httpCode int, lastErr string) error {
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	var nextVal any
+	if nextAttemptAt != nil {
+		nextVal = nextAttemptAt.UTC().Format(time.RFC3339Nano)
+	}
+	_, err := s.db.ExecContext(ctx, `
+UPDATE webhook_deliveries
+SET status = ?, attempt_count = ?, next_attempt_at = ?, last_http_code = ?, last_error = ?, updated_at = ?
+WHERE id = ?`,
+		status, attemptCount, nextVal, httpCode, lastErr, nowStr, id,
+	)
+	return err
+}
+
+const selectMessageCols = `
+SELECT id, api_key_id, account_id, idempotency_key, payload_hash,
+       from_address, recipients_json, subject, status,
+       attempt_count, max_attempts, next_attempt_at,
+       provider_message_id, smtp_code, error_message, created_at, updated_at
+FROM messages`
 
 type scanner interface {
 	Scan(dest ...any) error
@@ -420,13 +882,42 @@ func (s *Store) scanAccount(row scanner, decryptSecret bool) (domain.Account, er
 	return acc, nil
 }
 
+func (s *Store) scanWebhook(row scanner, decryptSecret bool) (domain.Webhook, error) {
+	var h domain.Webhook
+	var secretEnc, eventsJSON, createdStr string
+	var active int
+
+	err := row.Scan(&h.ID, &h.Name, &h.URL, &secretEnc, &eventsJSON, &active, &createdStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Webhook{}, domain.ErrNotFound
+	}
+	if err != nil {
+		return domain.Webhook{}, err
+	}
+
+	_ = json.Unmarshal([]byte(eventsJSON), &h.Events)
+	h.Active = active == 1
+	h.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
+
+	if decryptSecret && secretEnc != "" {
+		plain, err := s.box.Decrypt(secretEnc)
+		if err != nil {
+			return domain.Webhook{}, err
+		}
+		h.Secret = plain
+	}
+	return h, nil
+}
+
 func scanMessageRow(row scanner) (domain.MessageRecord, error) {
 	var rec domain.MessageRecord
 	var recipientsJSON, status, createdStr, updatedStr string
+	var nextAttempt sql.NullString
 
 	err := row.Scan(
 		&rec.ID, &rec.APIKeyID, &rec.AccountID, &rec.IdempotencyKey, &rec.PayloadHash,
 		&rec.FromAddress, &recipientsJSON, &rec.Subject, &status,
+		&rec.AttemptCount, &rec.MaxAttempts, &nextAttempt,
 		&rec.ProviderMessageID, &rec.SMTPCode, &rec.ErrorMessage, &createdStr, &updatedStr,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -440,6 +931,11 @@ func scanMessageRow(row scanner) (domain.MessageRecord, error) {
 	rec.Status = domain.SubmissionStatus(status)
 	rec.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
 	rec.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedStr)
+	if nextAttempt.Valid {
+		if t, err := time.Parse(time.RFC3339Nano, nextAttempt.String); err == nil {
+			rec.NextAttemptAt = &t
+		}
+	}
 	return rec, nil
 }
 

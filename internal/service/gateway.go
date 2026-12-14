@@ -21,17 +21,19 @@ type Limits struct {
 	MaxAttachmentBytes       int64
 	MaxTotalAttachmentsBytes int64
 	MaxRecipientsPerMessage  int
+	MaxRetryAttempts         int
 	AllowInsecureSMTP        bool
 }
 
 type Gateway struct {
 	store     ports.Store
 	providers map[domain.ProviderType]ports.EmailProvider
+	webhooks  *WebhookDispatcher
 	limiter   *AccountRateLimiter
 	limits    Limits
 }
 
-func NewGateway(store ports.Store, providers map[domain.ProviderType]ports.EmailProvider, limits Limits) *Gateway {
+func NewGateway(store ports.Store, providers map[domain.ProviderType]ports.EmailProvider, webhooks *WebhookDispatcher, limits Limits) *Gateway {
 	if limits.MaxAttachmentBytes <= 0 {
 		limits.MaxAttachmentBytes = 10 * 1024 * 1024
 	}
@@ -41,9 +43,13 @@ func NewGateway(store ports.Store, providers map[domain.ProviderType]ports.Email
 	if limits.MaxRecipientsPerMessage <= 0 {
 		limits.MaxRecipientsPerMessage = 50
 	}
+	if limits.MaxRetryAttempts <= 0 {
+		limits.MaxRetryAttempts = 5
+	}
 	return &Gateway{
 		store:     store,
 		providers: providers,
+		webhooks:  webhooks,
 		limiter:   NewAccountRateLimiter(),
 		limits:    limits,
 	}
@@ -110,7 +116,7 @@ type SendResponse struct {
 	RetryAfter int                  `json:"retry_after_seconds,omitempty"`
 }
 
-func (g *Gateway) SendMessage(ctx context.Context, apiKey domain.APIKey, idempotencyKey string, msg domain.Message) (SendResponse, error) {
+func (g *Gateway) SendMessage(ctx context.Context, apiKey domain.APIKey, idempotencyKey string, msg domain.Message, async bool) (SendResponse, error) {
 	idempotencyKey = strings.TrimSpace(idempotencyKey)
 	if idempotencyKey == "" || len(idempotencyKey) > 128 {
 		return SendResponse{}, fmt.Errorf("%w: Idempotency-Key header is required (1-128 chars)", domain.ErrValidation)
@@ -138,13 +144,32 @@ func (g *Gateway) SendMessage(ctx context.Context, apiKey domain.APIKey, idempot
 	}
 	msg.From = account.FromAddress
 
-	provider, ok := g.providers[account.Provider]
-	if !ok {
+	if _, ok := g.providers[account.Provider]; !ok {
 		return SendResponse{}, fmt.Errorf("%w: provider %q not registered", domain.ErrValidation, account.Provider)
 	}
 
 	allRecipients := collectRecipients(msg)
+	for _, rcpt := range allRecipients {
+		if suppressed, sup, err := g.store.IsSuppressed(ctx, extractBareEmail(rcpt)); err != nil {
+			return SendResponse{}, err
+		} else if suppressed {
+			return SendResponse{}, fmt.Errorf("%w: %s (%s)", domain.ErrSuppressed, sup.Email, sup.Reason)
+		}
+	}
+
 	payloadHash := computePayloadHash(msg)
+	initialStatus := domain.StatusProcessing
+	var storedPayload *domain.Message
+	var nextAttempt *time.Time
+	attemptCount := 1
+
+	if async {
+		initialStatus = domain.StatusQueued
+		storedPayload = &msg
+		now := time.Now().UTC()
+		nextAttempt = &now
+		attemptCount = 0
+	}
 
 	rec := domain.MessageRecord{
 		ID:             uuid.NewString(),
@@ -155,10 +180,13 @@ func (g *Gateway) SendMessage(ctx context.Context, apiKey domain.APIKey, idempot
 		FromAddress:    account.FromAddress,
 		Recipients:     allRecipients,
 		Subject:        msg.Subject,
-		Status:         domain.StatusProcessing,
+		Status:         initialStatus,
+		AttemptCount:   attemptCount,
+		MaxAttempts:    g.limits.MaxRetryAttempts,
+		NextAttemptAt:  nextAttempt,
 	}
 
-	existing, created, err := g.store.ReserveMessage(ctx, rec)
+	existing, created, err := g.store.ReserveMessage(ctx, rec, storedPayload)
 	if err != nil {
 		return SendResponse{}, err
 	}
@@ -166,24 +194,37 @@ func (g *Gateway) SendMessage(ctx context.Context, apiKey domain.APIKey, idempot
 		return SendResponse{Record: existing, Replayed: true}, nil
 	}
 
-	// Cek kuota harian persisten (mulai awal hari UTC) sebelum mengirim.
+	if async {
+		g.emitWebhook(ctx, "message.queued", existing)
+		return SendResponse{Record: existing, Replayed: false}, nil
+	}
+
+	// Mode sinkron: langsung eksekusi sekali tanpa background retry.
+	updated, retryAfter, err := g.executeDirectSubmission(ctx, account, existing, msg)
+	if err != nil {
+		return SendResponse{Record: updated, RetryAfter: retryAfter}, err
+	}
+	return SendResponse{Record: updated, Replayed: false}, nil
+}
+
+func (g *Gateway) executeDirectSubmission(ctx context.Context, account domain.Account, rec domain.MessageRecord, msg domain.Message) (domain.MessageRecord, int, error) {
 	startOfDay := time.Now().UTC().Truncate(24 * time.Hour)
 	sentToday, err := g.store.CountAccountSentSince(ctx, account.ID, startOfDay)
 	if err != nil {
-		_ = g.store.UpdateMessageResult(ctx, existing.ID, domain.StatusSMTPRejected, "", 0, "quota check failed")
-		return SendResponse{}, err
+		_ = g.store.UpdateMessageResult(ctx, rec.ID, domain.StatusSMTPRejected, "", 0, "quota check failed")
+		return rec, 0, err
 	}
-	// sentToday sudah mencakup record 'processing' ini, jadi cek > DailyQuota.
 	if sentToday > account.DailyQuota {
-		_ = g.store.UpdateMessageResult(ctx, existing.ID, domain.StatusSMTPRejected, "", 0, domain.ErrQuotaExceeded.Error())
-		return SendResponse{}, domain.ErrQuotaExceeded
+		_ = g.store.UpdateMessageResult(ctx, rec.ID, domain.StatusSMTPRejected, "", 0, domain.ErrQuotaExceeded.Error())
+		return rec, 0, domain.ErrQuotaExceeded
 	}
 
 	if allowed, retryAfter := g.limiter.Allow(account.ID, account.RateLimitPerMin); !allowed {
-		_ = g.store.UpdateMessageResult(ctx, existing.ID, domain.StatusSMTPRejected, "", 0, domain.ErrRateLimited.Error())
-		return SendResponse{RetryAfter: int(retryAfter.Seconds())}, domain.ErrRateLimited
+		_ = g.store.UpdateMessageResult(ctx, rec.ID, domain.StatusSMTPRejected, "", 0, domain.ErrRateLimited.Error())
+		return rec, int(retryAfter.Seconds()), domain.ErrRateLimited
 	}
 
+	provider := g.providers[account.Provider]
 	res, sendErr := provider.Send(ctx, account, msg)
 	errText := ""
 	if sendErr != nil {
@@ -193,20 +234,100 @@ func (g *Gateway) SendMessage(ctx context.Context, apiKey domain.APIKey, idempot
 		}
 	}
 
-	if err := g.store.UpdateMessageResult(ctx, existing.ID, res.Status, res.ProviderMessageID, res.SMTPCode, errText); err != nil {
-		return SendResponse{}, err
+	if err := g.store.UpdateMessageResult(ctx, rec.ID, res.Status, res.ProviderMessageID, res.SMTPCode, errText); err != nil {
+		return rec, 0, err
 	}
 
-	updated, err := g.store.GetMessage(ctx, existing.ID, apiKey.ID)
-	if err != nil {
-		return SendResponse{}, err
+	if res.Status == domain.StatusSMTPRejected && !res.Temporary {
+		g.maybeSuppressHardBounce(ctx, rec.ID, rec.Recipients, res.SMTPCode, errText)
 	}
+
+	updated, err := g.store.GetMessage(ctx, rec.ID, rec.APIKeyID)
+	if err != nil {
+		return rec, 0, err
+	}
+
+	g.emitWebhook(ctx, "message."+string(updated.Status), updated)
 
 	if sendErr != nil && errors.Is(sendErr, domain.ErrInsecureForbidden) {
-		return SendResponse{Record: updated}, sendErr
+		return updated, 0, sendErr
+	}
+	return updated, 0, nil
+}
+
+// ProcessDeliveryEvent mengorelasikan laporan bukti eksternal (DSN bounce/delivered dari IMAP atau webhook)
+// ke catatan pesan di database dan menambahkan alamat hard-bounce ke suppression list.
+func (g *Gateway) ProcessDeliveryEvent(ctx context.Context, ev domain.DeliveryEvent) (domain.MessageRecord, bool, error) {
+	if ev.ProviderMessageID == "" && ev.MessageID == "" {
+		return domain.MessageRecord{}, false, nil
 	}
 
-	return SendResponse{Record: updated, Replayed: false}, nil
+	var rec domain.MessageRecord
+	var err error
+	if ev.MessageID != "" {
+		rec, err = g.store.GetMessage(ctx, ev.MessageID, "")
+	} else {
+		rec, err = g.store.FindMessageByProviderID(ctx, ev.ProviderMessageID)
+	}
+	if errors.Is(err, domain.ErrNotFound) {
+		return domain.MessageRecord{}, false, nil
+	}
+	if err != nil {
+		return domain.MessageRecord{}, false, err
+	}
+
+	if ev.Status != domain.StatusBounced && ev.Status != domain.StatusDelivered {
+		return rec, false, nil
+	}
+
+	detail := ev.Reason
+	if ev.EnhancedCode != "" && detail != "" {
+		detail = fmt.Sprintf("[%s] %s", ev.EnhancedCode, detail)
+	}
+
+	if err := g.store.UpdateMessageResult(ctx, rec.ID, ev.Status, rec.ProviderMessageID, rec.SMTPCode, detail); err != nil {
+		return domain.MessageRecord{}, false, err
+	}
+
+	if ev.Status == domain.StatusBounced && ev.Permanent && ev.Recipient != "" {
+		_ = g.store.AddSuppression(ctx, domain.Suppression{
+			Email:           ev.Recipient,
+			Reason:          detail,
+			SMTPCode:        550,
+			SourceMessageID: rec.ID,
+		})
+	}
+
+	updated, err := g.store.GetMessage(ctx, rec.ID, "")
+	if err != nil {
+		return domain.MessageRecord{}, false, err
+	}
+	g.emitWebhook(ctx, "message."+string(updated.Status), updated)
+	return updated, true, nil
+}
+
+// maybeSuppressHardBounce hanya menambahkan suppression otomatis untuk penolakan 550/551/553
+// saat penerima tunggal agar tidak salah memblokir penerima CC/lainnya pada email multi-penerima.
+func (g *Gateway) maybeSuppressHardBounce(ctx context.Context, messageID string, recipients []string, smtpCode int, reason string) {
+	if len(recipients) != 1 {
+		return
+	}
+	if smtpCode != 550 && smtpCode != 551 && smtpCode != 553 {
+		return
+	}
+	_ = g.store.AddSuppression(ctx, domain.Suppression{
+		Email:           extractBareEmail(recipients[0]),
+		Reason:          reason,
+		SMTPCode:        smtpCode,
+		SourceMessageID: messageID,
+	})
+}
+
+func (g *Gateway) emitWebhook(ctx context.Context, eventType string, data any) {
+	if g.webhooks == nil {
+		return
+	}
+	_ = g.webhooks.EmitEvent(ctx, eventType, data)
 }
 
 func (g *Gateway) validateMessage(msg domain.Message) error {
@@ -253,6 +374,13 @@ func (g *Gateway) validateMessage(msg domain.Message) error {
 		}
 	}
 	return nil
+}
+
+func extractBareEmail(raw string) string {
+	if parsed, err := mail.ParseAddress(raw); err == nil {
+		return strings.ToLower(strings.TrimSpace(parsed.Address))
+	}
+	return strings.ToLower(strings.TrimSpace(raw))
 }
 
 func collectRecipients(msg domain.Message) []string {

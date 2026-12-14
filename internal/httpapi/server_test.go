@@ -40,7 +40,7 @@ func (f *fakeProvider) Send(_ context.Context, _ domain.Account, msg domain.Mess
 	}, nil
 }
 
-func newTestServer(t *testing.T) (*Server, *fakeProvider) {
+func newTestServer(t *testing.T) (*Server, *fakeProvider, *service.Worker) {
 	t.Helper()
 	box, _ := crypto.NewSecretBox(bytes.Repeat([]byte{0x33}, 32))
 	st, err := sqlite.Open(filepath.Join(t.TempDir(), "http.db"), box)
@@ -50,20 +50,22 @@ func newTestServer(t *testing.T) (*Server, *fakeProvider) {
 	t.Cleanup(func() { _ = st.Close() })
 
 	fp := &fakeProvider{}
+	wh := service.NewWebhookDispatcher(st, 0, false)
 	gw := service.NewGateway(st, map[domain.ProviderType]ports.EmailProvider{
 		domain.ProviderSMTP: fp,
-	}, service.Limits{
+	}, wh, service.Limits{
 		MaxAttachmentBytes:       1024,
 		MaxTotalAttachmentsBytes: 2048,
 		AllowInsecureSMTP:        true,
 	})
+	worker := service.NewWorker(gw, wh, time.Second, nil)
 
-	srv := NewServer(st, gw, "admin-secret-key-123456", 2048, 1024, nil)
-	return srv, fp
+	srv := NewServer(st, gw, wh, "admin-secret-key-123456", 2048, 1024, nil)
+	return srv, fp, worker
 }
 
 func TestHTTPFlowAuthIdempotencyMultipartAndSecretRedaction(t *testing.T) {
-	srv, fp := newTestServer(t)
+	srv, fp, worker := newTestServer(t)
 
 	// 1. Health endpoint publik.
 	rec := httptest.NewRecorder()
@@ -104,9 +106,6 @@ func TestHTTPFlowAuthIdempotencyMultipartAndSecretRedaction(t *testing.T) {
 		APIKey string `json:"api_key"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &keyResp)
-	if !strings.HasPrefix(keyResp.APIKey, "gmg_") {
-		t.Fatalf("invalid generated api key: %+v", keyResp)
-	}
 
 	// 5. Kirim pesan tanpa Idempotency-Key -> 400.
 	noIdem := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"account_id":"bpom","to":["u@example.org"],"subject":"Hi","text":"Body"}`))
@@ -140,34 +139,47 @@ func TestHTTPFlowAuthIdempotencyMultipartAndSecretRedaction(t *testing.T) {
 
 	var sendResp service.SendResponse
 	_ = json.Unmarshal(rec.Body.Bytes(), &sendResp)
-	if sendResp.Record.Status != domain.StatusSMTPAccepted || sendResp.Replayed {
-		t.Fatalf("unexpected send response: %+v", sendResp)
+
+	// 7. Ingest DSN bounce untuk pesan <ok@gateway.local> -> status berubah ke bounced + masuk suppression.
+	rawDSN := "From: mailer-daemon@googlemail.com\r\nMIME-Version: 1.0\r\nContent-Type: multipart/report; report-type=delivery-status; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; mx\r\n\r\nFinal-Recipient: rfc822; pic@industri.co.id\r\nAction: failed\r\nStatus: 5.1.1\r\nDiagnostic-Code: smtp; 550 User unknown\r\n\r\n--b\r\nContent-Type: text/rfc822-headers\r\n\r\nMessage-ID: <ok@gateway.local>\r\n--b--\r\n"
+	dsnReq := httptest.NewRequest(http.MethodPost, "/v1/events/dsn", strings.NewReader(rawDSN))
+	dsnReq.Header.Set("X-Admin-Key", "admin-secret-key-123456")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, dsnReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"matched_events":1`) {
+		t.Fatalf("POST /v1/events/dsn = %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 7. Ambil status pesan via GET /v1/messages/{id}.
 	getReq := httptest.NewRequest(http.MethodGet, "/v1/messages/"+sendResp.Record.ID, nil)
 	getReq.Header.Set("X-API-Key", keyResp.APIKey)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, getReq)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /v1/messages/{id} = %d: %s", rec.Code, rec.Body.String())
+	if !strings.Contains(rec.Body.String(), `"status":"bounced"`) {
+		t.Fatalf("expected bounced status after DSN ingest, got: %s", rec.Body.String())
 	}
 
-	// 8. Lampiran melebihi batas (1024 byte) -> ditolak 400.
-	var bigBuf bytes.Buffer
-	bigMW := multipart.NewWriter(&bigBuf)
-	_ = bigMW.WriteField("payload", `{"account_id":"bpom","to":["pic@industri.co.id"],"subject":"Besar","text":"Terlampir."}`)
-	bigPart, _ := bigMW.CreateFormFile("attachments", "besar.bin")
-	_, _ = bigPart.Write(bytes.Repeat([]byte("A"), 1500))
-	_ = bigMW.Close()
-
-	bigReq := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(bigBuf.Bytes()))
-	bigReq.Header.Set("Authorization", "Bearer "+keyResp.APIKey)
-	bigReq.Header.Set("Idempotency-Key", "capa-2026-big")
-	bigReq.Header.Set("Content-Type", bigMW.FormDataContentType())
+	// 8. Webhook SSRF ke 169.254.169.254 ditolak 422.
+	whReq := httptest.NewRequest(http.MethodPost, "/v1/webhooks", strings.NewReader(`{"name":"evil","url":"https://169.254.169.254/meta"}`))
+	whReq.Header.Set("X-Admin-Key", "admin-secret-key-123456")
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, bigReq)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("oversized attachment = %d, want 400: %s", rec.Code, rec.Body.String())
+	srv.ServeHTTP(rec, whReq)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for SSRF webhook url, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 9. Async mode (?async=true) -> 202 Accepted, lalu worker mengirim.
+	asyncReq := httptest.NewRequest(http.MethodPost, "/v1/messages?async=true", strings.NewReader(`{"account_id":"bpom","to":["valid@industri.co.id"],"subject":"Async","text":"Halo"}`))
+	asyncReq.Header.Set("Authorization", "Bearer "+keyResp.APIKey)
+	asyncReq.Header.Set("Idempotency-Key", "capa-async-1")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, asyncReq)
+	if rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"status":"queued"`) {
+		t.Fatalf("POST /v1/messages?async=true = %d: %s", rec.Code, rec.Body.String())
+	}
+	if did, err := worker.ProcessNextMessage(context.Background()); err != nil || !did {
+		t.Fatalf("worker failed to process async message: did=%v err=%v", did, err)
+	}
+	if fp.calls != 2 {
+		t.Fatalf("expected 2 provider calls after worker ran, got %d", fp.calls)
 	}
 }

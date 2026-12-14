@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/rijallmmuk/go-mail-gateway/internal/adapters/bounce"
 	"github.com/rijallmmuk/go-mail-gateway/internal/crypto"
 	"github.com/rijallmmuk/go-mail-gateway/internal/domain"
 	"github.com/rijallmmuk/go-mail-gateway/internal/ports"
@@ -22,6 +23,7 @@ import (
 type Server struct {
 	store       ports.Store
 	gateway     *service.Gateway
+	webhooks    *service.WebhookDispatcher
 	adminAPIKey string
 	maxBodySize int64
 	maxAttSize  int64
@@ -29,7 +31,7 @@ type Server struct {
 	mux         *http.ServeMux
 }
 
-func NewServer(store ports.Store, gateway *service.Gateway, adminAPIKey string, maxTotalAttachmentBytes int64, maxAttachmentBytes int64, logger *slog.Logger) *Server {
+func NewServer(store ports.Store, gateway *service.Gateway, webhooks *service.WebhookDispatcher, adminAPIKey string, maxTotalAttachmentBytes int64, maxAttachmentBytes int64, logger *slog.Logger) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -43,6 +45,7 @@ func NewServer(store ports.Store, gateway *service.Gateway, adminAPIKey string, 
 	s := &Server{
 		store:       store,
 		gateway:     gateway,
+		webhooks:    webhooks,
 		adminAPIKey: adminAPIKey,
 		maxBodySize: maxTotalAttachmentBytes + 2*1024*1024,
 		maxAttSize:  maxAttachmentBytes,
@@ -60,12 +63,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 
-	// Rute admin (manajemen akun pengirim & API key aplikasi).
+	// Rute admin: akun, API key, DLQ, suppression list, webhook, dan ingest DSN bounce.
 	s.mux.HandleFunc("POST /v1/accounts", s.requireAdmin(s.handleUpsertAccount))
 	s.mux.HandleFunc("GET /v1/accounts", s.requireAdmin(s.handleListAccounts))
 	s.mux.HandleFunc("DELETE /v1/accounts/{id}", s.requireAdmin(s.handleDeleteAccount))
 	s.mux.HandleFunc("POST /v1/api-keys", s.requireAdmin(s.handleCreateAPIKey))
 	s.mux.HandleFunc("GET /v1/api-keys", s.requireAdmin(s.handleListAPIKeys))
+
+	s.mux.HandleFunc("GET /v1/dlq", s.requireAdmin(s.handleListDLQ))
+	s.mux.HandleFunc("GET /v1/suppressions", s.requireAdmin(s.handleListSuppressions))
+	s.mux.HandleFunc("DELETE /v1/suppressions/{email}", s.requireAdmin(s.handleDeleteSuppression))
+
+	s.mux.HandleFunc("POST /v1/webhooks", s.requireAdmin(s.handleCreateWebhook))
+	s.mux.HandleFunc("GET /v1/webhooks", s.requireAdmin(s.handleListWebhooks))
+	s.mux.HandleFunc("DELETE /v1/webhooks/{id}", s.requireAdmin(s.handleDeleteWebhook))
+
+	s.mux.HandleFunc("POST /v1/events/dsn", s.requireAdmin(s.handleIngestDSN))
 
 	// Rute pengiriman pesan (terautentikasi per aplikasi).
 	s.mux.HandleFunc("POST /v1/messages", s.requireAppKey(s.handleSendMessage))
@@ -256,6 +269,142 @@ func (s *Server) handleListAPIKeys(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"api_keys": keys})
 }
 
+func (s *Server) handleListDLQ(w http.ResponseWriter, r *http.Request) {
+	items, err := s.store.ListMessagesByStatus(r.Context(), domain.StatusDeadLetter, 100)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list dead-letter messages")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"messages": items})
+}
+
+func (s *Server) handleListSuppressions(w http.ResponseWriter, r *http.Request) {
+	items, err := s.store.ListSuppressions(r.Context(), 200)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list suppressions")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"suppressions": items})
+}
+
+func (s *Server) handleDeleteSuppression(w http.ResponseWriter, r *http.Request) {
+	email := strings.TrimSpace(r.PathValue("email"))
+	if email == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "email is required")
+		return
+	}
+	if err := s.store.DeleteSuppression(r.Context(), email); err != nil {
+		s.mapDomainError(w, err, 0)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type createWebhookRequest struct {
+	Name   string   `json:"name"`
+	URL    string   `json:"url"`
+	Secret string   `json:"secret"`
+	Events []string `json:"events"`
+}
+
+func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req createWebhookRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON payload")
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	req.URL = strings.TrimSpace(req.URL)
+	if req.Name == "" || req.URL == "" {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "name and url are required")
+		return
+	}
+	if s.webhooks != nil {
+		if err := s.webhooks.ValidateURL(req.URL); err != nil {
+			s.mapDomainError(w, err, 0)
+			return
+		}
+	}
+
+	secret := strings.TrimSpace(req.Secret)
+	if secret == "" {
+		generated, err := crypto.GenerateAPIKey()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to generate webhook secret")
+			return
+		}
+		secret = "whsec_" + strings.TrimPrefix(generated, "gmg_")
+	}
+
+	hook := domain.Webhook{
+		ID:     uuid.NewString(),
+		Name:   req.Name,
+		URL:    req.URL,
+		Secret: secret,
+		Events: req.Events,
+		Active: true,
+	}
+	if err := s.store.CreateWebhook(r.Context(), hook); err != nil {
+		s.mapDomainError(w, err, 0)
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"webhook": hook,
+		"secret":  secret,
+	})
+}
+
+func (s *Server) handleListWebhooks(w http.ResponseWriter, r *http.Request) {
+	hooks, err := s.store.ListWebhooks(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list webhooks")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"webhooks": hooks})
+}
+
+func (s *Server) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "webhook id is required")
+		return
+	}
+	if err := s.store.DeleteWebhook(r.Context(), id); err != nil {
+		s.mapDomainError(w, err, 0)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleIngestDSN(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "failed to read DSN body")
+		return
+	}
+
+	events, err := bounce.ParseDSN(raw)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_dsn", err.Error())
+		return
+	}
+
+	matched := 0
+	for _, ev := range events {
+		if _, ok, err := s.gateway.ProcessDeliveryEvent(r.Context(), ev); err == nil && ok {
+			matched++
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"parsed_events":  len(events),
+		"matched_events": matched,
+	})
+}
+
 type sendMessageJSON struct {
 	AccountID  string            `json:"account_id"`
 	From       string            `json:"from"`
@@ -271,6 +420,7 @@ type sendMessageJSON struct {
 	InReplyTo  string            `json:"in_reply_to"`
 	References []string          `json:"references"`
 	Headers    map[string]string `json:"headers"`
+	Async      bool              `json:"async"`
 }
 
 func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
@@ -282,7 +432,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	msg, err := s.parseSendRequest(r)
+	msg, asyncFlag, err := s.parseSendRequest(r)
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
@@ -292,9 +442,12 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
+	if strings.EqualFold(r.URL.Query().Get("async"), "true") || r.URL.Query().Get("async") == "1" {
+		asyncFlag = true
+	}
 
 	key := apiKeyFromContext(r.Context())
-	resp, err := s.gateway.SendMessage(r.Context(), key, idempotencyKey, msg)
+	resp, err := s.gateway.SendMessage(r.Context(), key, idempotencyKey, msg, asyncFlag)
 	if err != nil {
 		s.mapDomainError(w, err, resp.RetryAfter)
 		return
@@ -302,6 +455,8 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 
 	statusCode := http.StatusOK
 	switch resp.Record.Status {
+	case domain.StatusQueued:
+		statusCode = http.StatusAccepted
 	case domain.StatusSMTPRejected:
 		statusCode = http.StatusBadGateway
 	case domain.StatusSubmissionUnknown:
@@ -326,12 +481,12 @@ func (s *Server) handleGetMessage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"message": rec})
 }
 
-func (s *Server) parseSendRequest(r *http.Request) (domain.Message, error) {
+func (s *Server) parseSendRequest(r *http.Request) (domain.Message, bool, error) {
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 
 	if strings.HasPrefix(ct, "multipart/form-data") {
 		if err := r.ParseMultipartForm(4 << 20); err != nil {
-			return domain.Message{}, fmt.Errorf("invalid multipart payload: %w", err)
+			return domain.Message{}, false, fmt.Errorf("invalid multipart payload: %w", err)
 		}
 		defer func() {
 			if r.MultipartForm != nil {
@@ -342,7 +497,7 @@ func (s *Server) parseSendRequest(r *http.Request) (domain.Message, error) {
 		var req sendMessageJSON
 		if meta := strings.TrimSpace(r.FormValue("payload")); meta != "" {
 			if err := json.Unmarshal([]byte(meta), &req); err != nil {
-				return domain.Message{}, errors.New("invalid JSON in multipart 'payload' field")
+				return domain.Message{}, false, errors.New("invalid JSON in multipart 'payload' field")
 			}
 		} else {
 			req = sendMessageJSON{
@@ -358,6 +513,7 @@ func (s *Server) parseSendRequest(r *http.Request) (domain.Message, error) {
 				HTML:      r.FormValue("html"),
 				MessageID: r.FormValue("message_id"),
 				InReplyTo: r.FormValue("in_reply_to"),
+				Async:     strings.EqualFold(r.FormValue("async"), "true"),
 			}
 		}
 
@@ -365,19 +521,19 @@ func (s *Server) parseSendRequest(r *http.Request) (domain.Message, error) {
 		if r.MultipartForm != nil {
 			for _, fh := range r.MultipartForm.File["attachments"] {
 				if fh.Size > s.maxAttSize {
-					return domain.Message{}, fmt.Errorf("attachment %q exceeds limit (%d bytes)", fh.Filename, s.maxAttSize)
+					return domain.Message{}, false, fmt.Errorf("attachment %q exceeds limit (%d bytes)", fh.Filename, s.maxAttSize)
 				}
 				f, err := fh.Open()
 				if err != nil {
-					return domain.Message{}, fmt.Errorf("open attachment %q: %w", fh.Filename, err)
+					return domain.Message{}, false, fmt.Errorf("open attachment %q: %w", fh.Filename, err)
 				}
 				data, readErr := io.ReadAll(io.LimitReader(f, s.maxAttSize+1))
 				_ = f.Close()
 				if readErr != nil {
-					return domain.Message{}, fmt.Errorf("read attachment %q: %w", fh.Filename, readErr)
+					return domain.Message{}, false, fmt.Errorf("read attachment %q: %w", fh.Filename, readErr)
 				}
 				if int64(len(data)) > s.maxAttSize {
-					return domain.Message{}, fmt.Errorf("attachment %q exceeds limit (%d bytes)", fh.Filename, s.maxAttSize)
+					return domain.Message{}, false, fmt.Errorf("attachment %q exceeds limit (%d bytes)", fh.Filename, s.maxAttSize)
 				}
 				msg.Attachments = append(msg.Attachments, domain.Attachment{
 					Filename:    fh.Filename,
@@ -386,14 +542,14 @@ func (s *Server) parseSendRequest(r *http.Request) (domain.Message, error) {
 				})
 			}
 		}
-		return msg, nil
+		return msg, req.Async, nil
 	}
 
 	var req sendMessageJSON
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		return domain.Message{}, errors.New("invalid JSON payload")
+		return domain.Message{}, false, errors.New("invalid JSON payload")
 	}
-	return toDomainMessage(req), nil
+	return toDomainMessage(req), req.Async, nil
 }
 
 func toDomainMessage(req sendMessageJSON) domain.Message {
@@ -429,7 +585,11 @@ func splitCSVOrMulti(values []string) []string {
 
 func (s *Server) mapDomainError(w http.ResponseWriter, err error, retryAfter int) {
 	switch {
-	case errors.Is(err, domain.ErrValidation), errors.Is(err, domain.ErrInvalidFrom), errors.Is(err, domain.ErrInsecureForbidden):
+	case errors.Is(err, domain.ErrValidation),
+		errors.Is(err, domain.ErrInvalidFrom),
+		errors.Is(err, domain.ErrInsecureForbidden),
+		errors.Is(err, domain.ErrSuppressed),
+		errors.Is(err, domain.ErrUnsafeWebhookURL):
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 	case errors.Is(err, domain.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", err.Error())
