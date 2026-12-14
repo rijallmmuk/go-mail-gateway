@@ -1,0 +1,105 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/rijallmmuk/go-mail-gateway/internal/adapters/smtp"
+	"github.com/rijallmmuk/go-mail-gateway/internal/adapters/sqlite"
+	"github.com/rijallmmuk/go-mail-gateway/internal/config"
+	"github.com/rijallmmuk/go-mail-gateway/internal/crypto"
+	"github.com/rijallmmuk/go-mail-gateway/internal/domain"
+	"github.com/rijallmmuk/go-mail-gateway/internal/httpapi"
+	"github.com/rijallmmuk/go-mail-gateway/internal/ports"
+	"github.com/rijallmmuk/go-mail-gateway/internal/service"
+)
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	cfg, err := config.LoadFromEnv()
+	if err != nil {
+		logger.Error("invalid configuration", "error", err)
+		os.Exit(1)
+	}
+
+	box, err := crypto.NewSecretBox(cfg.MasterKey)
+	if err != nil {
+		logger.Error("failed to initialize cipher", "error", err)
+		os.Exit(1)
+	}
+
+	store, err := sqlite.Open(cfg.SQLitePath, box)
+	if err != nil {
+		logger.Error("failed to open sqlite store", "error", err)
+		os.Exit(1)
+	}
+	defer func() { _ = store.Close() }()
+
+	if cfg.BootstrapAppKey != "" {
+		err := store.CreateAPIKey(context.Background(), domain.APIKey{
+			ID:              uuid.NewString(),
+			Name:            cfg.BootstrapAppKeyName,
+			KeyHash:         crypto.HashToken(cfg.BootstrapAppKey),
+			AllowedAccounts: []string{"*"},
+			Active:          true,
+		})
+		if err != nil && !errors.Is(err, domain.ErrAlreadyExists) {
+			logger.Error("failed to bootstrap app api key", "error", err)
+			os.Exit(1)
+		}
+	}
+
+	smtpProvider := smtp.NewProvider(cfg.SMTPTimeout, cfg.AllowInsecureSMTP)
+	gw := service.NewGateway(store, map[domain.ProviderType]ports.EmailProvider{
+		domain.ProviderSMTP: smtpProvider,
+	}, service.Limits{
+		MaxAttachmentBytes:       cfg.MaxAttachmentBytes,
+		MaxTotalAttachmentsBytes: cfg.MaxTotalAttachmentsBytes,
+		MaxRecipientsPerMessage:  cfg.MaxRecipientsPerMessage,
+		AllowInsecureSMTP:        cfg.AllowInsecureSMTP,
+	})
+
+	api := httpapi.NewServer(store, gw, cfg.AdminAPIKey, cfg.MaxTotalAttachmentsBytes, cfg.MaxAttachmentBytes, logger)
+
+	httpServer := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           api,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      45 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		logger.Info("go-mail-gateway listening",
+			"addr", cfg.ListenAddr,
+			"sqlite_path", cfg.SQLitePath,
+			"allow_insecure_smtp", cfg.AllowInsecureSMTP,
+		)
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("http server stopped unexpectedly", "error", err)
+			stop()
+		}
+	}()
+
+	<-ctx.Done()
+	logger.Info("shutting down gracefully")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		logger.Error("graceful shutdown failed", "error", err)
+	}
+}
