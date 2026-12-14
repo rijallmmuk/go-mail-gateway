@@ -670,7 +670,9 @@ func (s *Server) mapDomainError(w http.ResponseWriter, err error, retryAfter int
 		writeError(w, http.StatusUnauthorized, "unauthorized", err.Error())
 	case errors.Is(err, domain.ErrAlreadyExists), errors.Is(err, domain.ErrIdempotencyClash):
 		writeError(w, http.StatusConflict, "conflict", err.Error())
-	case errors.Is(err, domain.ErrRateLimited), errors.Is(err, domain.ErrQuotaExceeded):
+	case errors.Is(err, domain.ErrQuotaExceeded):
+		writeError(w, http.StatusTooManyRequests, "quota_exceeded", err.Error())
+	case errors.Is(err, domain.ErrRateLimited):
 		if retryAfter > 0 {
 			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 		}

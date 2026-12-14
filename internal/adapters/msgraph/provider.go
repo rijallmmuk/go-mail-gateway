@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"strings"
 	"sync"
@@ -197,7 +198,15 @@ func buildGraphPayload(msg domain.Message) (map[string]any, error) {
 		messageObj["bccRecipients"] = mapRecipients(msg.Bcc)
 	}
 	if msg.ReplyTo != "" {
-		messageObj["replyTo"] = mapRecipients([]string{msg.ReplyTo})
+		addresses, err := mail.ParseAddressList(msg.ReplyTo)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid reply_to", domain.ErrValidation)
+		}
+		var replies []string
+		for _, address := range addresses {
+			replies = append(replies, address.Address)
+		}
+		messageObj["replyTo"] = mapRecipients(replies)
 	}
 
 	var headers []map[string]string

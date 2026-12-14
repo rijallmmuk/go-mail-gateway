@@ -448,6 +448,11 @@ func (g *Gateway) maybeSuppressHardBounce(ctx context.Context, messageID string,
 	if len(recipients) != 1 {
 		return
 	}
+	// A sender quota or policy rejection can also use 550. Require recipient evidence.
+	lower := strings.ToLower(reason)
+	if !(strings.Contains(lower, "5.1.1") || strings.Contains(lower, "user unknown") || strings.Contains(lower, "no such user")) {
+		return
+	}
 	if smtpCode != 550 && smtpCode != 551 && smtpCode != 553 {
 		return
 	}
@@ -490,7 +495,7 @@ func (g *Gateway) validateMessage(msg domain.Message) error {
 		}
 	}
 	if msg.ReplyTo != "" {
-		if _, err := mail.ParseAddress(msg.ReplyTo); err != nil {
+		if _, err := mail.ParseAddressList(msg.ReplyTo); err != nil {
 			return fmt.Errorf("%w: invalid reply_to %q", domain.ErrValidation, msg.ReplyTo)
 		}
 	}

@@ -3,6 +3,7 @@ package mimeutil
 import (
 	"bytes"
 	"fmt"
+	netmail "net/mail"
 	"strings"
 
 	mail "github.com/wneessen/go-mail"
@@ -47,9 +48,11 @@ func BuildMailMsg(account domain.Account, msg domain.Message) (*mail.Msg, error)
 		}
 	}
 	if msg.ReplyTo != "" {
-		if err := m.ReplyTo(msg.ReplyTo); err != nil {
+		addresses, err := netmail.ParseAddressList(msg.ReplyTo)
+		if err != nil {
 			return nil, fmt.Errorf("%w: invalid reply_to address: %v", domain.ErrValidation, err)
 		}
+		m.ReplyToMailAddress(addresses...)
 	}
 
 	m.Subject(msg.Subject)

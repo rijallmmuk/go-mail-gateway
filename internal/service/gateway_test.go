@@ -213,3 +213,27 @@ func TestWorkerAsyncRetryDLQHardBounceSuppressionAndUnknownNoRetry(t *testing.T)
 		t.Fatalf("expected ErrSuppressed on previously hard-bounced address, got %v", err)
 	}
 }
+
+func TestQuota550RetryAfterRecovery(t *testing.T) {
+	p := &stubProvider{res: domain.SubmissionResult{Status: domain.StatusSMTPRejected, SMTPCode: 550, Category: domain.ErrCatQuotaExceeded}, err: errors.New("550 5.4.5 Daily user sending limit exceeded")}
+	gw, _ := newTestGateway(t, p)
+	ctx := context.Background()
+	_, err := gw.UpsertAccount(ctx, domain.Account{ID: "utama", Name: "Test", FromAddress: "mail@example.org", SMTPHost: "localhost", Active: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := domain.APIKey{ID: "test", AllowedAccounts: []string{"utama"}, Active: true}
+	msg := domain.Message{AccountID: "utama", To: []string{"pic@example.org"}, Subject: "Test", TextBody: "Test", ReplyTo: "a@example.org, b@example.org"}
+	first, err := gw.SendMessage(ctx, key, "sinata-log-1-utama", msg, false)
+	if err != nil || first.Record.Status != domain.StatusSMTPRejected {
+		t.Fatal(first, err)
+	}
+	p.err = nil
+	p.res = domain.SubmissionResult{Status: domain.StatusSMTPAccepted, SMTPCode: 250}
+	for i := 0; i < 2; i++ {
+		r, err := gw.SendMessage(ctx, key, "sinata-log-1-utama-r1", msg, false)
+		if err != nil || r.Record.Status != domain.StatusSMTPAccepted || r.Replayed != (i == 1) || p.calls != 2 {
+			t.Fatal(r, err, p.calls)
+		}
+	}
+}

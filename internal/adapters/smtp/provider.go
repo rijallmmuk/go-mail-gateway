@@ -293,7 +293,7 @@ func classifyErrorCategory(code int, enhanced, msg string) domain.ErrorCategory 
 	case code == 421 || strings.Contains(lower, "421 ") || strings.Contains(lower, "4.7.0") || strings.Contains(lower, "try again later") ||
 		strings.Contains(lower, "rate limit") || strings.Contains(lower, "too many"):
 		return domain.ErrCatRateLimited
-	case code == 550 || code == 551 || code == 553 || strings.HasPrefix(enh, "5.1.") || strings.Contains(lower, "user unknown"):
+	case strings.HasPrefix(enh, "5.1.") || strings.Contains(lower, "5.1.1") || strings.Contains(lower, "user unknown") || strings.Contains(lower, "no such user"):
 		return domain.ErrCatPermanentRecipient
 	case strings.Contains(lower, "tls") || strings.Contains(lower, "x509") || strings.Contains(lower, "certificate") || strings.Contains(lower, "starttls"):
 		return domain.ErrCatTLSError
