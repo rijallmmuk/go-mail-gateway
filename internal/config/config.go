@@ -13,7 +13,9 @@ import (
 
 type Config struct {
 	ListenAddr               string
+	DBDriver                 string
 	SQLitePath               string
+	MySQLDSN                 string
 	MasterKey                []byte
 	AdminAPIKey              string
 	BootstrapAppKey          string
@@ -32,7 +34,9 @@ type Config struct {
 func LoadFromEnv() (Config, error) {
 	cfg := Config{
 		ListenAddr:               envOrDefault("LISTEN_ADDR", "127.0.0.1:8085"),
+		DBDriver:                 strings.ToLower(envOrDefault("DB_DRIVER", "sqlite")),
 		SQLitePath:               envOrDefault("SQLITE_PATH", "./data/gateway.db"),
+		MySQLDSN:                 strings.TrimSpace(os.Getenv("MYSQL_DSN")),
 		AdminAPIKey:              strings.TrimSpace(os.Getenv("ADMIN_API_KEY")),
 		BootstrapAppKey:          strings.TrimSpace(os.Getenv("BOOTSTRAP_APP_KEY")),
 		BootstrapAppKeyName:      envOrDefault("BOOTSTRAP_APP_KEY_NAME", "default-app"),
@@ -59,6 +63,16 @@ func LoadFromEnv() (Config, error) {
 
 	if len(cfg.AdminAPIKey) < 16 {
 		return Config{}, errors.New("ADMIN_API_KEY is required and must be at least 16 characters")
+	}
+
+	switch cfg.DBDriver {
+	case "sqlite":
+	case "mysql":
+		if cfg.MySQLDSN == "" {
+			return Config{}, errors.New("MYSQL_DSN is required when DB_DRIVER=mysql")
+		}
+	default:
+		return Config{}, fmt.Errorf("unsupported DB_DRIVER %q (supported: sqlite, mysql)", cfg.DBDriver)
 	}
 
 	return cfg, nil

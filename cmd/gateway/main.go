@@ -15,6 +15,7 @@ import (
 
 	"github.com/rijallmmuk/go-mail-gateway/internal/adapters/gmailapi"
 	"github.com/rijallmmuk/go-mail-gateway/internal/adapters/msgraph"
+	"github.com/rijallmmuk/go-mail-gateway/internal/adapters/mysql"
 	"github.com/rijallmmuk/go-mail-gateway/internal/adapters/smtp"
 	"github.com/rijallmmuk/go-mail-gateway/internal/adapters/sqlite"
 	"github.com/rijallmmuk/go-mail-gateway/internal/config"
@@ -40,9 +41,15 @@ func main() {
 		os.Exit(1)
 	}
 
-	store, err := sqlite.Open(cfg.SQLitePath, box)
+	var store ports.Store
+	switch cfg.DBDriver {
+	case "mysql":
+		store, err = mysql.Open(cfg.MySQLDSN, box)
+	default:
+		store, err = sqlite.Open(cfg.SQLitePath, box)
+	}
 	if err != nil {
-		logger.Error("failed to open sqlite store", "error", err)
+		logger.Error("failed to open store", "driver", cfg.DBDriver, "error", err)
 		os.Exit(1)
 	}
 	defer func() { _ = store.Close() }()
@@ -102,7 +109,7 @@ func main() {
 	go func() {
 		logger.Info("go-mail-gateway listening",
 			"addr", cfg.ListenAddr,
-			"sqlite_path", cfg.SQLitePath,
+			"db_driver", cfg.DBDriver,
 			"allow_insecure_smtp", cfg.AllowInsecureSMTP,
 			"allow_private_webhooks", cfg.AllowPrivateWebhooks,
 		)
