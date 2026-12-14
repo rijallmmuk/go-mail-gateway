@@ -9,6 +9,7 @@ const (
 	StatusQueued            SubmissionStatus = "queued"
 	StatusProcessing        SubmissionStatus = "processing"
 	StatusSMTPAccepted      SubmissionStatus = "smtp_accepted"
+	StatusProviderAccepted  SubmissionStatus = "provider_accepted"
 	StatusSMTPRejected      SubmissionStatus = "smtp_rejected"
 	StatusRetryScheduled    SubmissionStatus = "retry_scheduled"
 	StatusDeadLetter        SubmissionStatus = "dead_letter"

@@ -62,6 +62,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /health", s.handleHealth)
+	s.mux.HandleFunc("GET /v1/providers", s.requireAdmin(s.handleListProviders))
 
 	// Rute admin: akun, API key, DLQ, suppression list, webhook, dan ingest DSN bounce.
 	s.mux.HandleFunc("POST /v1/accounts", s.requireAdmin(s.handleUpsertAccount))
@@ -94,6 +95,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+}
+
+func (s *Server) handleListProviders(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"providers": s.gateway.ProvidersInfo()})
 }
 
 func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {

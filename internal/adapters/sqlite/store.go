@@ -605,7 +605,7 @@ func (s *Store) CountAccountSentSince(ctx context.Context, accountID string, sin
 SELECT COUNT(*) FROM messages
 WHERE account_id = ?
   AND created_at >= ?
-  AND status IN ('processing', 'smtp_accepted', 'submission_unknown', 'delivered')`,
+  AND status IN ('processing', 'smtp_accepted', 'provider_accepted', 'submission_unknown', 'delivered')`,
 		accountID, since.UTC().Format(time.RFC3339Nano),
 	).Scan(&count)
 	return count, err

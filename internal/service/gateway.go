@@ -61,8 +61,8 @@ func (g *Gateway) UpsertAccount(ctx context.Context, acc domain.Account) (domain
 	acc.FromAddress = strings.ToLower(strings.TrimSpace(acc.FromAddress))
 	acc.SMTPHost = strings.TrimSpace(acc.SMTPHost)
 
-	if acc.ID == "" || acc.Name == "" || acc.FromAddress == "" || acc.SMTPHost == "" {
-		return domain.Account{}, fmt.Errorf("%w: id, name, from_address, and smtp_host are required", domain.ErrValidation)
+	if acc.ID == "" || acc.Name == "" || acc.FromAddress == "" {
+		return domain.Account{}, fmt.Errorf("%w: id, name, and from_address are required", domain.ErrValidation)
 	}
 	if _, err := mail.ParseAddress(acc.FromAddress); err != nil {
 		return domain.Account{}, fmt.Errorf("%w: invalid from_address", domain.ErrValidation)
@@ -73,24 +73,33 @@ func (g *Gateway) UpsertAccount(ctx context.Context, acc domain.Account) (domain
 	if _, ok := g.providers[acc.Provider]; !ok {
 		return domain.Account{}, fmt.Errorf("%w: unsupported provider %q", domain.ErrValidation, acc.Provider)
 	}
-	if acc.TLSMode == "" {
-		acc.TLSMode = domain.TLSModeStartTLS
-	}
-	if acc.TLSMode == domain.TLSModeNone && !g.limits.AllowInsecureSMTP {
-		return domain.Account{}, domain.ErrInsecureForbidden
-	}
-	if acc.AuthMode == "" {
-		acc.AuthMode = domain.AuthModeAuto
-	}
-	if acc.SMTPPort <= 0 || acc.SMTPPort > 65535 {
-		switch acc.TLSMode {
-		case domain.TLSModeSSL:
-			acc.SMTPPort = 465
-		case domain.TLSModeStartTLS:
-			acc.SMTPPort = 587
-		default:
-			acc.SMTPPort = 25
+
+	if acc.Provider == domain.ProviderSMTP {
+		if acc.SMTPHost == "" {
+			return domain.Account{}, fmt.Errorf("%w: smtp_host is required for smtp provider", domain.ErrValidation)
 		}
+		if acc.TLSMode == "" {
+			acc.TLSMode = domain.TLSModeStartTLS
+		}
+		if acc.TLSMode == domain.TLSModeNone && !g.limits.AllowInsecureSMTP {
+			return domain.Account{}, domain.ErrInsecureForbidden
+		}
+		if acc.AuthMode == "" {
+			acc.AuthMode = domain.AuthModeAuto
+		}
+		if acc.SMTPPort <= 0 || acc.SMTPPort > 65535 {
+			switch acc.TLSMode {
+			case domain.TLSModeSSL:
+				acc.SMTPPort = 465
+			case domain.TLSModeStartTLS:
+				acc.SMTPPort = 587
+			default:
+				acc.SMTPPort = 25
+			}
+		}
+	} else {
+		acc.TLSMode = ""
+		acc.AuthMode = domain.AuthModeXOAuth2
 	}
 	if acc.DailyQuota <= 0 {
 		acc.DailyQuota = 450
@@ -108,6 +117,22 @@ func (g *Gateway) UpsertAccount(ctx context.Context, acc domain.Account) (domain
 	}
 	saved.Secret = ""
 	return saved, nil
+}
+
+type ProviderInfo struct {
+	Name         string                      `json:"name"`
+	Capabilities domain.ProviderCapabilities `json:"capabilities"`
+}
+
+func (g *Gateway) ProvidersInfo() []ProviderInfo {
+	out := make([]ProviderInfo, 0, len(g.providers))
+	for _, p := range g.providers {
+		out = append(out, ProviderInfo{
+			Name:         p.Name(),
+			Capabilities: p.Capabilities(),
+		})
+	}
+	return out
 }
 
 type SendResponse struct {

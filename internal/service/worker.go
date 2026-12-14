@@ -119,7 +119,7 @@ func (w *Worker) ProcessNextMessage(ctx context.Context) (bool, error) {
 		_ = w.gateway.store.UpdateMessageResult(ctx, rec.ID, res.Status, res.ProviderMessageID, res.SMTPCode, "")
 		_ = w.gateway.store.DeleteMessagePayload(ctx, rec.ID)
 		if updated, gerr := w.gateway.store.GetMessage(ctx, rec.ID, ""); gerr == nil {
-			w.gateway.emitWebhook(ctx, "message.smtp_accepted", updated)
+			w.gateway.emitWebhook(ctx, "message."+string(updated.Status), updated)
 		}
 		return true, nil
 	}

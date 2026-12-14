@@ -5,7 +5,9 @@ import "time"
 type ProviderType string
 
 const (
-	ProviderSMTP ProviderType = "smtp"
+	ProviderSMTP     ProviderType = "smtp"
+	ProviderGmailAPI ProviderType = "gmail_api"
+	ProviderMSGraph  ProviderType = "ms_graph"
 )
 
 type TLSMode string
@@ -27,19 +29,19 @@ const (
 )
 
 // Account menyimpan konfigurasi satu akun pengirim secara terisolasi.
-// Password/secret tidak pernah diserialisasi ke JSON respons API.
+// Secret (App Password atau JSON OAuth2) dienkripsi di storage dan tidak pernah keluar di JSON API.
 type Account struct {
 	ID              string       `json:"id"`
 	Name            string       `json:"name"`
 	Provider        ProviderType `json:"provider"`
 	FromAddress     string       `json:"from_address"`
 	FromName        string       `json:"from_name"`
-	SMTPHost        string       `json:"smtp_host"`
-	SMTPPort        int          `json:"smtp_port"`
-	SMTPUsername    string       `json:"smtp_username"`
+	SMTPHost        string       `json:"smtp_host,omitempty"`
+	SMTPPort        int          `json:"smtp_port,omitempty"`
+	SMTPUsername    string       `json:"smtp_username,omitempty"`
 	Secret          string       `json:"-"`
-	TLSMode         TLSMode      `json:"tls_mode"`
-	AuthMode        AuthMode     `json:"auth_mode"`
+	TLSMode         TLSMode      `json:"tls_mode,omitempty"`
+	AuthMode        AuthMode     `json:"auth_mode,omitempty"`
 	DailyQuota      int          `json:"daily_quota"`
 	RateLimitPerMin int          `json:"rate_limit_per_min"`
 	Active          bool         `json:"active"`

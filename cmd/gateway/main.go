@@ -13,6 +13,8 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/rijallmmuk/go-mail-gateway/internal/adapters/gmailapi"
+	"github.com/rijallmmuk/go-mail-gateway/internal/adapters/msgraph"
 	"github.com/rijallmmuk/go-mail-gateway/internal/adapters/smtp"
 	"github.com/rijallmmuk/go-mail-gateway/internal/adapters/sqlite"
 	"github.com/rijallmmuk/go-mail-gateway/internal/config"
@@ -60,9 +62,13 @@ func main() {
 	}
 
 	smtpProvider := smtp.NewProvider(cfg.SMTPTimeout, cfg.AllowInsecureSMTP)
+	gmailProvider := gmailapi.NewProvider(cfg.SMTPTimeout)
+	graphProvider := msgraph.NewProvider(cfg.SMTPTimeout)
 	webhooks := service.NewWebhookDispatcher(store, cfg.WebhookTimeout, cfg.AllowPrivateWebhooks)
 	gw := service.NewGateway(store, map[domain.ProviderType]ports.EmailProvider{
-		domain.ProviderSMTP: smtpProvider,
+		domain.ProviderSMTP:     smtpProvider,
+		domain.ProviderGmailAPI: gmailProvider,
+		domain.ProviderMSGraph:  graphProvider,
 	}, webhooks, service.Limits{
 		MaxAttachmentBytes:       cfg.MaxAttachmentBytes,
 		MaxTotalAttachmentsBytes: cfg.MaxTotalAttachmentsBytes,
