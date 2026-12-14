@@ -3,12 +3,11 @@
 Self-hosted, multi-provider email gateway ringan berbasis **Go** (`wneessen/go-mail`) dengan pilihan penyimpanan **SQLite WAL** (default 1-container bergaya GOWA) atau **MySQL 8.0+ / MariaDB 10.6+** (`FOR UPDATE SKIP LOCKED` untuk multi-replica).
 
 ## Status Implementasi & Batasan Jujur
-- **Teruji otomatis (`go test -race`) + smoke test biner statis nyata:**
-  - Enkripsi **AES-256-GCM** & hash API key **SHA-256**.
-  - **SQLite WAL** durable outbox, crash recovery (`processing` → `submission_unknown`), idempotency, rate limiter per menit, dan kuota harian.
-  - Adapter **SMTP** (`wneessen/go-mail`) pada mock TCP SMTP (`250 OK`, `550`, putus setelah `DATA` → `submission_unknown`).
-  - Adapter **Gmail API OAuth2** (`gmail_api`, port 443, `gmail.send`) dan **Microsoft Graph API** (`ms_graph`, port 443, `client_credentials` & `refresh_token`) pada mock HTTPS `httptest.Server`.
-  - Async worker retry + DLQ, suppression list, parser RFC 3464 DSN (`bounced`/`delivered`), serta webhook HMAC-SHA256 + anti-SSRF.
+- **Teruji otomatis (`go test -race`) + uji Docker Compose nyata dengan Mailpit (`axllent/mailpit:v1.29`):**
+  - Container `distroless/static-debian12:nonroot` (`25.6 MB`, `read_only`, `cap_drop: ALL`, `-healthcheck` bawaan) terukur berjalan di **~3.3 MiB RAM** berstatus `(healthy)`.
+  - Pengiriman sinkron `multipart/form-data` + lampiran, replay `Idempotency-Key` (tanpa duplikasi), dan pengiriman asinkron outbox (`202 Accepted` → worker SQLite WAL) terverifikasi masuk utuh di REST API Mailpit.
+  - Enkripsi **AES-256-GCM**, hash API key **SHA-256**, crash recovery (`processing` → `submission_unknown`), rate limiter per menit, kuota harian, retry + DLQ, suppression list, parser RFC 3464 DSN (`bounced`/`delivered`), serta webhook HMAC-SHA256 + anti-SSRF.
+  - Adapter **Gmail API OAuth2** (`gmail_api`, port 443, `gmail.send`) dan **Microsoft Graph API** (`ms_graph`, port 443, `client_credentials` & `refresh_token`) teruji pada mock HTTPS `httptest.Server`.
   - Adapter **MySQL 8+/MariaDB** (`internal/adapters/mysql`): terkompilasi memenuhi `ports.Store` + teruji normalisasi DSN (`parseTime=true`, `loc=UTC`, `multiStatements=false`).
 - **Belum diuji live ke layanan eksternal produksi:**
   - Pengiriman nyata ke Google Cloud Gmail API, Microsoft Entra ID / Graph API, kotak masuk IMAP nyata (`internal/adapters/imap`), dan instance server MySQL/MariaDB nyata (uji live MySQL tersedia lewat `TEST_MYSQL_DSN=... go test ./internal/adapters/mysql`).

@@ -6,6 +6,13 @@ services:
     container_name: go-mail-gateway
     restart: unless-stopped
     mem_limit: 96m
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     env_file:
       - .env
     environment:
@@ -16,7 +23,13 @@ services:
       # Terkunci di loopback host agar REST API tidak pernah terekspos ke internet publik.
       - "127.0.0.1:8085:8085"
     volumes:
-      - ./data:/data
+      - mail_gateway_data:/data
+    healthcheck:
+      test: ["CMD", "/app/go-mail-gateway", "-healthcheck"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
 
   mailpit:
     image: axllent/mailpit:v1.29
@@ -26,3 +39,6 @@ services:
     ports:
       - "127.0.0.1:8025:8025"
       - "127.0.0.1:1025:1025"
+
+volumes:
+  mail_gateway_data:

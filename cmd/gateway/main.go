@@ -3,10 +3,14 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -27,6 +31,13 @@ import (
 )
 
 func main() {
+	healthcheck := flag.Bool("healthcheck", false, "run HTTP healthcheck against local gateway and exit")
+	flag.Parse()
+
+	if *healthcheck {
+		os.Exit(runHealthcheck())
+	}
+
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	cfg, err := config.LoadFromEnv()
@@ -128,4 +139,35 @@ func main() {
 		logger.Error("graceful http shutdown failed", "error", err)
 	}
 	wg.Wait()
+}
+
+func runHealthcheck() int {
+	target := strings.TrimSpace(os.Getenv("HEALTHCHECK_URL"))
+	if target == "" {
+		addr := strings.TrimSpace(os.Getenv("LISTEN_ADDR"))
+		if addr == "" {
+			addr = "127.0.0.1:8085"
+		}
+		_, port, err := net.SplitHostPort(addr)
+		if err != nil || port == "" {
+			port = "8085"
+		}
+		target = fmt.Sprintf("http://127.0.0.1:%s/health", port)
+	}
+
+	client := &http.Client{
+		Timeout: 3 * time.Second,
+		Transport: &http.Transport{
+			Proxy: nil, // Bypass proxy agar probe loopback selalu langsung.
+		},
+	}
+	resp, err := client.Get(target)
+	if err != nil {
+		return 1
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		return 0
+	}
+	return 1
 }
