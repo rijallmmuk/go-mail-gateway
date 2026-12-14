@@ -119,6 +119,116 @@ func (g *Gateway) UpsertAccount(ctx context.Context, acc domain.Account) (domain
 	return saved, nil
 }
 
+// VerifyAccount melakukan handshake nyata (EHLO -> STARTTLS -> AUTH atau OAuth2 token) tanpa mengirim email.
+// Jika id diisi dan secret kosong, memakai secret terenkripsi yang sudah tersimpan untuk id tersebut.
+func (g *Gateway) VerifyAccount(ctx context.Context, acc domain.Account) (domain.VerifyResult, error) {
+	acc.ID = strings.TrimSpace(acc.ID)
+	acc.FromAddress = strings.ToLower(strings.TrimSpace(acc.FromAddress))
+	acc.SMTPHost = strings.TrimSpace(acc.SMTPHost)
+
+	if acc.ID != "" && acc.Secret == "" {
+		if existing, err := g.store.GetAccount(ctx, acc.ID); err == nil {
+			acc.Secret = existing.Secret
+			if acc.Provider == "" {
+				acc.Provider = existing.Provider
+			}
+			if acc.FromAddress == "" {
+				acc.FromAddress = existing.FromAddress
+			}
+			if acc.SMTPHost == "" {
+				acc.SMTPHost = existing.SMTPHost
+			}
+			if acc.SMTPPort == 0 {
+				acc.SMTPPort = existing.SMTPPort
+			}
+			if acc.SMTPUsername == "" {
+				acc.SMTPUsername = existing.SMTPUsername
+			}
+			if acc.TLSMode == "" {
+				acc.TLSMode = existing.TLSMode
+			}
+			if acc.AuthMode == "" {
+				acc.AuthMode = existing.AuthMode
+			}
+		}
+	}
+
+	if acc.Provider == "" {
+		acc.Provider = domain.ProviderSMTP
+	}
+	provider, ok := g.providers[acc.Provider]
+	if !ok {
+		return domain.VerifyResult{}, fmt.Errorf("%w: unsupported provider %q", domain.ErrValidation, acc.Provider)
+	}
+	if acc.Provider == domain.ProviderSMTP {
+		if acc.SMTPHost == "" {
+			return domain.VerifyResult{}, fmt.Errorf("%w: smtp_host is required for smtp verification", domain.ErrValidation)
+		}
+		if acc.TLSMode == "" {
+			acc.TLSMode = domain.TLSModeStartTLS
+		}
+		if acc.TLSMode == domain.TLSModeNone && !g.limits.AllowInsecureSMTP {
+			return domain.VerifyResult{}, domain.ErrInsecureForbidden
+		}
+		if acc.AuthMode == "" {
+			acc.AuthMode = domain.AuthModeAuto
+		}
+		if acc.SMTPPort <= 0 || acc.SMTPPort > 65535 {
+			if acc.TLSMode == domain.TLSModeSSL {
+				acc.SMTPPort = 465
+			} else {
+				acc.SMTPPort = 587
+			}
+		}
+		if acc.SMTPUsername == "" && acc.FromAddress != "" {
+			acc.SMTPUsername = acc.FromAddress
+		}
+	}
+
+	return provider.Verify(ctx, acc), nil
+}
+
+// VerifyStoredAccount memverifikasi akun tersimpan dengan fitur anti-ban skip_if_sent_within.
+func (g *Gateway) VerifyStoredAccount(ctx context.Context, id string, skipIfSentWithin time.Duration) (domain.VerifyResult, error) {
+	acc, err := g.store.GetAccount(ctx, strings.TrimSpace(id))
+	if err != nil {
+		return domain.VerifyResult{}, err
+	}
+	if !acc.Active {
+		return domain.VerifyResult{
+			OK:        false,
+			Category:  domain.ErrCatUnknown,
+			Error:     "account is inactive",
+			CheckedAt: time.Now().UTC(),
+		}, nil
+	}
+
+	if skipIfSentWithin > 0 {
+		stats, err := g.store.GetAccountStats(ctx, acc, time.Now().UTC().Add(-24*time.Hour))
+		if err == nil && stats.LastAcceptedAt != nil && time.Since(*stats.LastAcceptedAt) <= skipIfSentWithin {
+			return domain.VerifyResult{
+				OK:        true,
+				Skipped:   true,
+				CheckedAt: time.Now().UTC(),
+			}, nil
+		}
+	}
+
+	provider, ok := g.providers[acc.Provider]
+	if !ok {
+		return domain.VerifyResult{}, fmt.Errorf("%w: provider %q not registered", domain.ErrValidation, acc.Provider)
+	}
+	return provider.Verify(ctx, acc), nil
+}
+
+func (g *Gateway) GetAccountStats(ctx context.Context, id string) (domain.AccountStats, error) {
+	acc, err := g.store.GetAccount(ctx, strings.TrimSpace(id))
+	if err != nil {
+		return domain.AccountStats{}, err
+	}
+	return g.store.GetAccountStats(ctx, acc, time.Now().UTC().Add(-24*time.Hour))
+}
+
 type ProviderInfo struct {
 	Name         string                      `json:"name"`
 	Capabilities domain.ProviderCapabilities `json:"capabilities"`
@@ -271,6 +381,7 @@ func (g *Gateway) executeDirectSubmission(ctx context.Context, account domain.Ac
 	if err != nil {
 		return rec, 0, err
 	}
+	updated.ErrorCategory = res.Category
 
 	g.emitWebhook(ctx, "message."+string(updated.Status), updated)
 

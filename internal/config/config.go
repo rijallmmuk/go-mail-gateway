@@ -22,6 +22,7 @@ type Config struct {
 	BootstrapAppKeyName      string
 	AllowInsecureSMTP        bool
 	AllowPrivateWebhooks     bool
+	ForceIPv4                bool
 	SMTPTimeout              time.Duration
 	WebhookTimeout           time.Duration
 	WorkerPollInterval       time.Duration
@@ -42,6 +43,7 @@ func LoadFromEnv() (Config, error) {
 		BootstrapAppKeyName:      envOrDefault("BOOTSTRAP_APP_KEY_NAME", "default-app"),
 		AllowInsecureSMTP:        envBool("ALLOW_INSECURE_SMTP", false),
 		AllowPrivateWebhooks:     envBool("ALLOW_PRIVATE_WEBHOOKS", false),
+		ForceIPv4:                envBool("FORCE_IPV4", true),
 		SMTPTimeout:              time.Duration(envInt("SMTP_TIMEOUT_SECONDS", 20)) * time.Second,
 		WebhookTimeout:           time.Duration(envInt("WEBHOOK_TIMEOUT_SECONDS", 10)) * time.Second,
 		WorkerPollInterval:       time.Duration(envInt("WORKER_POLL_INTERVAL_MS", 1000)) * time.Millisecond,

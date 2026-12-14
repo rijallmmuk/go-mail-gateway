@@ -79,7 +79,7 @@ func main() {
 		}
 	}
 
-	smtpProvider := smtp.NewProvider(cfg.SMTPTimeout, cfg.AllowInsecureSMTP)
+	smtpProvider := smtp.NewProvider(cfg.SMTPTimeout, cfg.AllowInsecureSMTP, cfg.ForceIPv4)
 	gmailProvider := gmailapi.NewProvider(cfg.SMTPTimeout)
 	graphProvider := msgraph.NewProvider(cfg.SMTPTimeout)
 	webhooks := service.NewWebhookDispatcher(store, cfg.WebhookTimeout, cfg.AllowPrivateWebhooks)

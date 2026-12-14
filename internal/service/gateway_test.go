@@ -21,6 +21,9 @@ type stubProvider struct {
 }
 
 func (s *stubProvider) Name() string { return "smtp" }
+func (s *stubProvider) Verify(_ context.Context, _ domain.Account) domain.VerifyResult {
+	return domain.VerifyResult{OK: true, CheckedAt: time.Now().UTC()}
+}
 func (s *stubProvider) Capabilities() domain.ProviderCapabilities {
 	return domain.ProviderCapabilities{SupportsAttachments: true}
 }

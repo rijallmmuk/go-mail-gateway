@@ -66,6 +66,28 @@ func (p *Provider) Capabilities() domain.ProviderCapabilities {
 	}
 }
 
+func (p *Provider) Verify(ctx context.Context, account domain.Account) domain.VerifyResult {
+	now := time.Now().UTC()
+	var creds SecretPayload
+	if err := json.Unmarshal([]byte(account.Secret), &creds); err != nil || creds.ClientID == "" || creds.ClientSecret == "" || creds.RefreshToken == "" {
+		return domain.VerifyResult{
+			OK:        false,
+			Category:  domain.ErrCatAuthFailed,
+			Error:     "invalid or incomplete gmail_api oauth2 credentials",
+			CheckedAt: now,
+		}
+	}
+	if _, err := p.getAccessToken(ctx, account.ID, creds); err != nil {
+		return domain.VerifyResult{
+			OK:        false,
+			Category:  domain.ErrCatAuthFailed,
+			Error:     err.Error(),
+			CheckedAt: time.Now().UTC(),
+		}
+	}
+	return domain.VerifyResult{OK: true, CheckedAt: time.Now().UTC()}
+}
+
 func (p *Provider) Send(ctx context.Context, account domain.Account, msg domain.Message) (domain.SubmissionResult, error) {
 	var creds SecretPayload
 	if err := json.Unmarshal([]byte(account.Secret), &creds); err != nil {

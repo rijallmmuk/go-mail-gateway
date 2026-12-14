@@ -18,6 +18,40 @@ const (
 	StatusDelivered         SubmissionStatus = "delivered"
 )
 
+// ErrorCategory mengklasifikasikan penyebab kegagalan secara terstruktur agar klien tidak perlu menebak regex teks.
+type ErrorCategory string
+
+const (
+	ErrCatNone               ErrorCategory = ""
+	ErrCatAuthFailed         ErrorCategory = "auth_failed"
+	ErrCatQuotaExceeded      ErrorCategory = "quota_exceeded"
+	ErrCatRateLimited        ErrorCategory = "rate_limited"
+	ErrCatPermanentRecipient ErrorCategory = "permanent_recipient"
+	ErrCatTLSError           ErrorCategory = "tls_error"
+	ErrCatConnectionError    ErrorCategory = "connection_error"
+	ErrCatSubmissionUnknown  ErrorCategory = "submission_unknown"
+	ErrCatUnknown            ErrorCategory = "unknown"
+)
+
+type VerifyResult struct {
+	OK        bool          `json:"ok"`
+	Skipped   bool          `json:"skipped,omitempty"`
+	Category  ErrorCategory `json:"error_category,omitempty"`
+	SMTPCode  int           `json:"smtp_code,omitempty"`
+	Error     string        `json:"error,omitempty"`
+	CheckedAt time.Time     `json:"checked_at"`
+}
+
+type AccountStats struct {
+	AccountID       string     `json:"account_id"`
+	DailyQuota      int        `json:"daily_quota"`
+	SentLast24h     int        `json:"sent_last_24h"`
+	RemainingQuota  int        `json:"remaining_quota"`
+	LastAcceptedAt  *time.Time `json:"last_accepted_at,omitempty"`
+	SuppressedCount int        `json:"suppressed_count"`
+	DLQCount        int        `json:"dlq_count"`
+}
+
 type Attachment struct {
 	Filename    string `json:"filename"`
 	ContentType string `json:"content_type,omitempty"`
@@ -54,6 +88,7 @@ type SubmissionResult struct {
 	AcceptedAt        time.Time
 	SMTPCode          int
 	EnhancedCode      string
+	Category          ErrorCategory
 	Temporary         bool
 	Detail            string
 }
@@ -85,6 +120,7 @@ type MessageRecord struct {
 	NextAttemptAt     *time.Time       `json:"next_attempt_at,omitempty"`
 	ProviderMessageID string           `json:"provider_message_id,omitempty"`
 	SMTPCode          int              `json:"smtp_code,omitempty"`
+	ErrorCategory     ErrorCategory    `json:"error_category,omitempty"`
 	ErrorMessage      string           `json:"error_message,omitempty"`
 	CreatedAt         time.Time        `json:"created_at"`
 	UpdatedAt         time.Time        `json:"updated_at"`

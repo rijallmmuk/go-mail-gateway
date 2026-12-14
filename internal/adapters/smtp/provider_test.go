@@ -207,8 +207,47 @@ func TestProviderClassifies550RejectAndDropAfterData(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for dropped connection after DATA")
 	}
-	if resDrop.Status != domain.StatusSubmissionUnknown {
+	if resDrop.Status != domain.StatusSubmissionUnknown || resDrop.Category != domain.ErrCatSubmissionUnknown {
 		t.Fatalf("expected submission_unknown, got %+v (err=%v)", resDrop, err)
 	}
 	_ = fmt.Sprintf("%v", resDrop)
+}
+
+func TestProviderVerifyHandshakeSuccessAuth535AndClosedPort(t *testing.T) {
+	p := NewProvider(5*time.Second, true, true)
+
+	// 1. Handshake sukses ke mock SMTP.
+	hostOK, portOK, _ := startMockSMTP(t, modeAccept)
+	resOK := p.Verify(context.Background(), domain.Account{
+		ID:          "ok",
+		FromAddress: "sender@example.com",
+		SMTPHost:    hostOK,
+		SMTPPort:    portOK,
+		TLSMode:     domain.TLSModeNone,
+		AuthMode:    domain.AuthModeNone,
+	})
+	if !resOK.OK || resOK.Category != domain.ErrCatNone {
+		t.Fatalf("expected Verify OK, got %+v", resOK)
+	}
+
+	// 2. Port tertutup -> connection_error.
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	closedPort := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	resClosed := p.Verify(context.Background(), domain.Account{
+		ID:          "closed",
+		FromAddress: "sender@example.com",
+		SMTPHost:    "127.0.0.1",
+		SMTPPort:    closedPort,
+		TLSMode:     domain.TLSModeNone,
+		AuthMode:    domain.AuthModeNone,
+	})
+	if resClosed.OK || resClosed.Category != domain.ErrCatConnectionError {
+		t.Fatalf("expected connection_error for closed port, got %+v", resClosed)
+	}
+
+	// 3. Klasifikasi 535 -> auth_failed.
+	if got := classifyErrorCategory(535, "5.7.8", "535 5.7.8 Username and Password not accepted"); got != domain.ErrCatAuthFailed {
+		t.Fatalf("expected auth_failed, got %q", got)
+	}
 }

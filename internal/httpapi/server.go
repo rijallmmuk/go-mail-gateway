@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -66,6 +67,9 @@ func (s *Server) routes() {
 
 	// Rute admin: akun, API key, DLQ, suppression list, webhook, dan ingest DSN bounce.
 	s.mux.HandleFunc("POST /v1/accounts", s.requireAdmin(s.handleUpsertAccount))
+	s.mux.HandleFunc("POST /v1/accounts/verify", s.requireAdmin(s.handleVerifyRawAccount))
+	s.mux.HandleFunc("POST /v1/accounts/{id}/verify", s.requireAdmin(s.handleVerifyStoredAccount))
+	s.mux.HandleFunc("GET /v1/accounts/{id}/stats", s.requireAdmin(s.handleAccountStats))
 	s.mux.HandleFunc("GET /v1/accounts", s.requireAdmin(s.handleListAccounts))
 	s.mux.HandleFunc("DELETE /v1/accounts/{id}", s.requireAdmin(s.handleDeleteAccount))
 	s.mux.HandleFunc("POST /v1/api-keys", s.requireAdmin(s.handleCreateAPIKey))
@@ -221,6 +225,68 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleVerifyRawAccount(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req upsertAccountRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON payload")
+		return
+	}
+	res, err := s.gateway.VerifyAccount(r.Context(), domain.Account{
+		ID:           req.ID,
+		Provider:     req.Provider,
+		FromAddress:  req.FromAddress,
+		SMTPHost:     req.SMTPHost,
+		SMTPPort:     req.SMTPPort,
+		SMTPUsername: req.SMTPUsername,
+		Secret:       req.Secret,
+		TLSMode:      req.TLSMode,
+		AuthMode:     req.AuthMode,
+	})
+	if err != nil {
+		s.mapDomainError(w, err, 0)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleVerifyStoredAccount(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "account id is required")
+		return
+	}
+	var skipWithin time.Duration
+	if raw := strings.TrimSpace(r.URL.Query().Get("skip_if_sent_within")); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < 0 {
+			writeError(w, http.StatusBadRequest, "bad_request", "invalid skip_if_sent_within duration (e.g. 120m)")
+			return
+		}
+		skipWithin = d
+	}
+	res, err := s.gateway.VerifyStoredAccount(r.Context(), id, skipWithin)
+	if err != nil {
+		s.mapDomainError(w, err, 0)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAccountStats(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "account id is required")
+		return
+	}
+	stats, err := s.gateway.GetAccountStats(r.Context(), id)
+	if err != nil {
+		s.mapDomainError(w, err, 0)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"stats": stats})
 }
 
 type createAPIKeyRequest struct {

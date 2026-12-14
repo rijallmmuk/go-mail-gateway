@@ -31,10 +31,11 @@ type Store interface {
 	FindMessageByProviderID(ctx context.Context, providerMessageID string) (domain.MessageRecord, error)
 	ListMessagesByStatus(ctx context.Context, status domain.SubmissionStatus, limit int) ([]domain.MessageRecord, error)
 
-	// Outbox worker primitives.
+	// Outbox worker primitives & account stats.
 	RecoverProcessingMessages(ctx context.Context) (int64, error)
 	ClaimNextMessageJob(ctx context.Context, now time.Time) (*domain.QueuedMessageJob, error)
 	CountAccountSentSince(ctx context.Context, accountID string, since time.Time) (int, error)
+	GetAccountStats(ctx context.Context, account domain.Account, since time.Time) (domain.AccountStats, error)
 
 	// Suppression list (hard bounce protection).
 	AddSuppression(ctx context.Context, sup domain.Suppression) error

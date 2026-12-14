@@ -10,6 +10,7 @@ import (
 type EmailProvider interface {
 	Name() string
 	Send(ctx context.Context, account domain.Account, msg domain.Message) (domain.SubmissionResult, error)
+	Verify(ctx context.Context, account domain.Account) domain.VerifyResult
 	Capabilities() domain.ProviderCapabilities
 }
 

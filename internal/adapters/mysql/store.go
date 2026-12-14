@@ -582,6 +582,43 @@ WHERE account_id = ?
 	return count, err
 }
 
+func (s *Store) GetAccountStats(ctx context.Context, account domain.Account, since time.Time) (domain.AccountStats, error) {
+	sent, err := s.CountAccountSentSince(ctx, account.ID, since)
+	if err != nil {
+		return domain.AccountStats{}, err
+	}
+
+	var lastAccepted sql.NullTime
+	_ = s.db.QueryRowContext(ctx, `
+SELECT updated_at FROM messages
+WHERE account_id = ?
+  AND status IN ('smtp_accepted', 'provider_accepted', 'delivered')
+ORDER BY updated_at DESC LIMIT 1`, account.ID).Scan(&lastAccepted)
+
+	var supCount, dlqCount int
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM suppressions`).Scan(&supCount)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE account_id = ? AND status = 'dead_letter'`, account.ID).Scan(&dlqCount)
+
+	remaining := account.DailyQuota - sent
+	if remaining < 0 {
+		remaining = 0
+	}
+
+	stats := domain.AccountStats{
+		AccountID:       account.ID,
+		DailyQuota:      account.DailyQuota,
+		SentLast24h:     sent,
+		RemainingQuota:  remaining,
+		SuppressedCount: supCount,
+		DLQCount:        dlqCount,
+	}
+	if lastAccepted.Valid {
+		t := lastAccepted.Time.UTC()
+		stats.LastAcceptedAt = &t
+	}
+	return stats, nil
+}
+
 func (s *Store) AddSuppression(ctx context.Context, sup domain.Suppression) error {
 	email := strings.ToLower(strings.TrimSpace(sup.Email))
 	if email == "" {

@@ -26,6 +26,9 @@ type fakeProvider struct {
 }
 
 func (f *fakeProvider) Name() string { return "smtp" }
+func (f *fakeProvider) Verify(_ context.Context, _ domain.Account) domain.VerifyResult {
+	return domain.VerifyResult{OK: true, CheckedAt: time.Now().UTC()}
+}
 func (f *fakeProvider) Capabilities() domain.ProviderCapabilities {
 	return domain.ProviderCapabilities{SupportsAttachments: true}
 }
@@ -181,5 +184,22 @@ func TestHTTPFlowAuthIdempotencyMultipartAndSecretRedaction(t *testing.T) {
 	}
 	if fp.calls != 2 {
 		t.Fatalf("expected 2 provider calls after worker ran, got %d", fp.calls)
+	}
+
+	// 10. Cek endpoint stats & verify dengan skip_if_sent_within (anti-ban).
+	statsReq := httptest.NewRequest(http.MethodGet, "/v1/accounts/bpom/stats", nil)
+	statsReq.Header.Set("X-Admin-Key", "admin-secret-key-123456")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, statsReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"sent_last_24h":1`) {
+		t.Fatalf("GET /v1/accounts/bpom/stats = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	verReq := httptest.NewRequest(http.MethodPost, "/v1/accounts/bpom/verify?skip_if_sent_within=120m", nil)
+	verReq.Header.Set("X-Admin-Key", "admin-secret-key-123456")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, verReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"skipped":true`) {
+		t.Fatalf("POST /v1/accounts/bpom/verify skip = %d: %s", rec.Code, rec.Body.String())
 	}
 }
