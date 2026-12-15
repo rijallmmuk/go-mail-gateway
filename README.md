@@ -1,11 +1,12 @@
-# go-mail-gateway (Fase 1–4 Lengkap)
+# go-mail-gateway (v0.2.1 — Fase 1–4 Lengkap)
 
 Self-hosted, multi-provider email gateway ringan berbasis **Go** (`wneessen/go-mail`) dengan pilihan penyimpanan **SQLite WAL** (default 1-container bergaya GOWA) atau **MySQL 8.0+ / MariaDB 10.6+** (`FOR UPDATE SKIP LOCKED` untuk multi-replica).
 
 ## Status Implementasi & Batasan Jujur
-- **Teruji otomatis (`go test -race`) + uji Docker Compose nyata dengan Mailpit (`axllent/mailpit:v1.29`):**
+- **Teruji otomatis (`go test -race`) + uji Docker Compose nyata dengan Mailpit (`axllent/mailpit:v1.29`) + live Gmail SMTP (`smtp.gmail.com:587`):**
   - Container `distroless/static-debian12:nonroot` (`25.6 MB`, `read_only`, `cap_drop: ALL`, `-healthcheck` bawaan) terukur berjalan di **~3.3 MiB RAM** berstatus `(healthy)`.
-  - Pengiriman sinkron `multipart/form-data` + lampiran, replay `Idempotency-Key` (tanpa duplikasi), dan pengiriman asinkron outbox (`202 Accepted` → worker SQLite WAL) terverifikasi masuk utuh di REST API Mailpit.
+  - Pengiriman sinkron `multipart/form-data` + lampiran, multi-alamat `Reply-To`, replay `Idempotency-Key` (tanpa duplikasi), pemisahan kuota harian per pengirim, pencegahan suppression akibat rate-limit pengirim, dan pengiriman asinkron outbox (`202 Accepted` → worker SQLite WAL) teruji otomatis & divalidasi live pada Gmail SMTP (`v0.2.0`/`v0.2.1`).
+  - Endpoint `POST /v1/accounts/verify`, `POST /v1/accounts/{id}/verify?skip_if_sent_within=120m` (anti-ban), IPv4-first dialer (`FORCE_IPV4=true`) + 1× connect retry sebelum `MAIL FROM`, kategorisasi galat terstruktur (`error_category`), dan `GET /v1/accounts/{id}/stats`.
   - Enkripsi **AES-256-GCM**, hash API key **SHA-256**, crash recovery (`processing` → `submission_unknown`), rate limiter per menit, kuota harian, retry + DLQ, suppression list, parser RFC 3464 DSN (`bounced`/`delivered`), serta webhook HMAC-SHA256 + anti-SSRF.
   - Adapter **Gmail API OAuth2** (`gmail_api`, port 443, `gmail.send`) dan **Microsoft Graph API** (`ms_graph`, port 443, `client_credentials` & `refresh_token`) teruji pada mock HTTPS `httptest.Server`.
   - Adapter **MySQL 8+/MariaDB** (`internal/adapters/mysql`): terkompilasi memenuhi `ports.Store` + teruji normalisasi DSN (`parseTime=true`, `loc=UTC`, `multiStatements=false`).
@@ -30,6 +31,9 @@ Self-hosted, multi-provider email gateway ringan berbasis **Go** (`wneessen/go-m
 | `GET /health` | Publik | Cek konektivitas DB (`sqlite` / `mysql`) |
 | `GET /v1/providers` | `X-Admin-Key` | Daftar provider aktif & kapabilitasnya |
 | `POST/GET/DELETE /v1/accounts` | `X-Admin-Key` | Kelola akun pengirim (secret terenkripsi, tidak pernah ditampilkan) |
+| `POST /v1/accounts/verify` | `X-Admin-Key` | Uji handshake SMTP/OAuth2 nyata untuk kredensial sementara sebelum disimpan |
+| `POST /v1/accounts/{id}/verify` | `X-Admin-Key` | Uji akun tersimpan; mendukung `?skip_if_sent_within=120m` (anti-ban) |
+| `GET /v1/accounts/{id}/stats` | `X-Admin-Key` | Ringkasan kuota harian, terkirim 24 jam, DLQ, dan suppression akun |
 | `POST/GET /v1/api-keys` | `X-Admin-Key` | Terbitkan & lihat API key aplikasi pemanggil |
 | `POST /v1/messages` | `Bearer` / `X-API-Key` | Kirim email sinkron (`200`) atau antrekan asinkron (`?async=true` / `"async":true` → `202`), JSON atau `multipart/form-data` |
 | `GET /v1/messages/{id}` | `Bearer` / `X-API-Key` | Cek status pesan milik API key terkait |
